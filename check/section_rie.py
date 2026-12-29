@@ -218,6 +218,16 @@ class Container:
         expect_error_body(body, error_type, "payload %s" % (clip(payload, 80) or "(empty)"), **expected)
 
 
+def wait_for_log(container, text, times):
+    """Waits until a line is in the log often enough. Docker may be late."""
+    give_up = time.monotonic() + 5
+    while container.logs(400).count(text) < times:
+        if time.monotonic() > give_up:
+            return False
+        time.sleep(0.1)  # pause between attempts
+    return True
+
+
 # Checks against one container, in this order.
 
 

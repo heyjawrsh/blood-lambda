@@ -250,18 +250,20 @@ def run_first_sections(sections):
 
 
 def run(wanted_section):
-    """Proves one section, or all four."""
-    sections = ("fake", "rie", "events-fake", "events-rie") if wanted_section == "all" else (wanted_section,)
-    first = [section for section in sections if not section.startswith("events")]
-    events = [section for section in sections if section.startswith("events")]
-    total = wrong = 0
-    if first:
-        total, wrong = run_first_sections(first)
-    if events:
-        import prove_events  # it imports from this file
+    """Proves one section, or all of them."""
+    import prove_events  # these import from this file
+    import prove_stream
 
-        verdicts, problems = prove_events.run(events)
-        total += verdicts
-        wrong += problems
+    total = wrong = 0
+    for sections, prover in (
+        (("fake", "rie"), run_first_sections),
+        (("events-fake", "events-rie"), prove_events.run),
+        (("stream-fake", "stream-rie"), prove_stream.run),
+    ):
+        chosen = [section for section in sections if wanted_section in (section, "all")]
+        if chosen:
+            verdicts, problems = prover(chosen)
+            total += verdicts
+            wrong += problems
     print("%d verdicts, %d problems" % (total, wrong))
     return 1 if wrong else 0

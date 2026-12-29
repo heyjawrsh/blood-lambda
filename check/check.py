@@ -5,22 +5,27 @@ import json
 import os
 import signal
 import sys
+import traceback
 
 import section_events
 import section_fake
 import section_rie
+import section_stream
 from common import CannotRun
 from events_checks import KINDS
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STANDINS = os.path.join(HERE, "standins")
-SECTIONS = ("fake", "rie", "events-fake", "events-rie")
+PREFIXES = {"fake": "", "rie": "", "events": "events_", "stream": "stream_"}
+SECTIONS = ("fake", "rie", "events-fake", "events-rie", "stream-fake", "stream-rie")
 # The options each section needs.
 NEEDS = {
     "fake": ("probe",),
     "rie": ("bootstrap",),
     "events-fake": ("events_probe", "unmodeled"),
     "events-rie": ("events_bootstrap", "unmodeled"),
+    "stream-fake": ("stream_probe",),
+    "stream-rie": ("stream_bootstrap",),
 }
 
 
@@ -46,10 +51,9 @@ def executable(path, option):
     return path
 
 
-def standin_probe(name, image, events=False):
-    prefix = "events_" if events else ""
+def standin_probe(name, image, prefix=""):
     script = os.path.join(STANDINS, prefix + ("good.py" if name == "good" else "broken.py"))
-    modules = ["good.py"] + (["events_good.py"] if events else [])
+    modules = ["good.py"] + ([prefix + "good.py"] if prefix else [])
     return Probe(
         command=[sys.executable, script],
         image=image,
@@ -102,7 +106,7 @@ def run_sections(options):
     # Every argument is checked before anything starts.
     if options.standin:
         for section in sections:
-            targets[section] = standin_probe(options.standin, options.standin_image, section.startswith("events"))
+            targets[section] = standin_probe(options.standin, options.standin_image, PREFIXES[section.split("-")[0]])
     else:
         if "fake" in sections:
             path = executable(options.probe, "--probe")
@@ -120,6 +124,14 @@ def run_sections(options):
             targets["events-rie"] = Probe(
                 image=section_rie.IMAGE, files=[(path, "/var/task/bootstrap")], artifact=path
             )
+        if "stream-fake" in sections:
+            path = executable(options.stream_probe, "--stream-probe")
+            targets["stream-fake"] = Probe(command=[path], artifact=path)
+        if "stream-rie" in sections:
+            path = executable(options.stream_bootstrap, "--stream-bootstrap")
+            targets["stream-rie"] = Probe(
+                image=section_rie.IMAGE, files=[(path, "/var/task/bootstrap")], artifact=path
+            )
     if any(section.startswith("events") for section in sections):
         if not options.unmodeled or not os.path.isfile(options.unmodeled):
             raise CannotRun("--unmodeled must name the unmodeled.json file; see --help")
@@ -133,6 +145,10 @@ def run_sections(options):
         section_events.run_fake(targets["events-fake"], options.unmodeled, report, **only)
     if "events-rie" in sections:
         section_events.run_rie(targets["events-rie"], options.unmodeled, report, print_logs, **only)
+    if "stream-fake" in sections:
+        section_stream.run_fake(targets["stream-fake"], report)
+    if "stream-rie" in sections:
+        section_stream.run_rie(targets["stream-rie"], report, print_logs)
     counts = {status: sum(r.status == status for r in results) for status in ("ok", "warn", "FAIL")}
     if options.json:
         print(json.dumps([[r.section, r.name, r.status, r.detail] for r in results]))
@@ -152,6 +168,8 @@ def main():
     parser.add_argument("--events-probe", help="the macOS arm64 events probe, for the events-fake section")
     parser.add_argument("--events-bootstrap", help="the Linux arm64 events bootstrap, for the events-rie section")
     parser.add_argument("--unmodeled", help="the events probe's unmodeled.json, for both events sections")
+    parser.add_argument("--stream-probe", help="the macOS arm64 stream probe, for the stream-fake section")
+    parser.add_argument("--stream-bootstrap", help="the Linux arm64 stream bootstrap, for the stream-rie section")
     parser.add_argument(
         "--section", choices=SECTIONS + ("all",), default="all",
         help="all, the default, runs every section whose artifacts are given",
@@ -180,6 +198,11 @@ def main():
         return 2
     except KeyboardInterrupt:
         print("cannot run: interrupted", file=sys.stderr)
+        return 2
+    except Exception:
+        # A mistake in the check must not look like a failing probe.
+        traceback.print_exc()
+        print("cannot run: the check itself failed, see above", file=sys.stderr)
         return 2
 
 
