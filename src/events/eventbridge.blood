@@ -1,0 +1,19 @@
+/// Events from Amazon EventBridge, scheduled ones included.
+namespace lambda.eventbridge
+
+@derive(std.Json)
+pub struct Event {
+    /// Who sent the event, such as `aws.s3`.
+    pub source: str
+    @std.Json(rename: "detail-type") pub detail_type: str
+    /// Whatever the sender put there. Read it with `event.detail.decode<Order>()`.
+    pub detail: lambda.Json
+    pub id: Option<str>
+    pub version: Option<str>
+    pub account: Option<str>
+    pub time: Option<str>
+    @std.Json(rename: "region") pub aws_region: Option<str>
+    pub resources: Option<Vec<str>>
+    /// The replay that sent the event again, when one did.
+    @std.Json(rename: "replay-name") pub replay_name: Option<str>
+}

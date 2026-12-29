@@ -1,0 +1,26 @@
+namespace lambda
+
+@derive(std.Json)
+priv struct Holder { any: Json, maybe: Option<Json> }
+
+test "any JSON comes back exactly as it arrived" {
+    for text in ["null", "[]", "-0.0", "1e400", "123456789012345678901234567890", r#"{"b":1, "a":[{}],"a":2}"#, r#""\ud800 \u00e9""#] {
+        let holder = std.json.decode<Holder>("{\"any\": $text ,\"maybe\":$text}")?
+        assert holder.any.text == text
+        assert std.json.encode(holder.any) == text
+    }
+}
+
+test "a value reads as a type, or fails as an invalid event" {
+    let value = Json { text: "[1,2]" }
+    assert value.decode<Vec<u64>>()? == [1, 2]
+    assert (try value.decode<str>()) is .Err(error) && error.kind == "InvalidEvent"
+}
+
+test "a null entry is missing, and goes back out as null" {
+    let entries = std.json.decode<Entries<str>>(r#"{"a":"1","b":null,"c":""}"#)?
+    assert entries.lookup("a") == .Some("1") && entries.lookup("c") == .Some("")
+    assert entries.lookup("b") is .None && entries.lookup("d") is .None
+    assert std.json.encode(entries) == r#"{"a":"1","b":null,"c":""}"#
+    assert (try std.json.decode<Entries<str>>(r#"{"a":1}"#)) is .Err(_)
+}

@@ -1,0 +1,15 @@
+{
+  "sqs": [],
+  "sqs_batch": [],
+  "sns": [],
+  "s3": [],
+  "eventbridge": [],
+  "apigw_rest": [
+    "requestContext.awsEndpointRequestId",
+    "requestContext.isCanaryRequest",
+    "requestContext.wafResponseCode",
+    "requestContext.webaclArn"
+  ],
+  "apigw_http": [],
+  "function_url": []
+}

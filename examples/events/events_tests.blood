@@ -1,0 +1,13 @@
+namespace events
+
+test "only the messages that say fail are retried" {
+    let event = std.json.decode<lambda.sqs.Event>(r#"{"Records":[{"messageId":"a","body":"fail"},{"messageId":"b","body":"fail "},{"messageId":"c","body":"fail"}]}"#)?
+    assert [failure.item_identifier.clone() for failure in retry_failed(event).batch_item_failures] == ["a", "c"]
+}
+
+test "mode picks the response" {
+    let request = std.json.decode<lambda.http.Request>(r#"{"rawPath":"/","requestContext":{"http":{"method":"GET"}},"body":"hi","queryStringParameters":{"mode":"base64","code":"418"}}"#)?
+    assert answer_http(request)?.body == "aGk="
+    request.query_string_parameters = .Some(std.json.decode<lambda.Entries<str>>(r#"{"mode":"status","code":"418"}"#)?)
+    assert answer_http(request)?.status == 418
+}

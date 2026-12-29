@@ -1,0 +1,135 @@
+namespace lambda.http
+
+/// From AWS's page on Lambda integrations for HTTP APIs.
+priv const API: str = r#"{"version":"2.0","routeKey":"$default","rawPath":"/my/path","rawQueryString":"parameter1=value1&parameter1=value2&parameter2=value",
+ "cookies":["cookie1","cookie2"],"headers":{"header1":"value1","header2":"value1,value2"},
+ "queryStringParameters":{"parameter1":"value1,value2","parameter2":"value"},
+ "requestContext":{"accountId":"123456789012","apiId":"api-id",
+  "authentication":{"clientCert":{"clientCertPem":"CERT_CONTENT","subjectDN":"www.example.com","issuerDN":"Example issuer","serialNumber":"a1:a1:a1:a1:a1:a1:a1:a1:a1:a1:a1:a1:a1:a1:a1:a1","validity":{"notBefore":"May 28 12:30:02 2019 GMT","notAfter":"Aug  5 09:36:04 2021 GMT"}}},
+  "authorizer":{"jwt":{"claims":{"claim1":"value1","claim2":"value2"},"scopes":["scope1","scope2"]}},
+  "domainName":"id.execute-api.us-east-1.amazonaws.com","domainPrefix":"id",
+  "http":{"method":"POST","path":"/my/path","protocol":"HTTP/1.1","sourceIp":"192.0.2.1","userAgent":"agent"},
+  "requestId":"id","routeKey":"$default","stage":"$default","time":"12/Mar/2020:19:03:58 +0000","timeEpoch":1583348638390},
+ "body":"Hello from Lambda","pathParameters":{"parameter1":"value1"},"isBase64Encoded":false,"stageVariables":{"stageVariable1":"value1","stageVariable2":"value2"}}"#
+
+/// From AWS's page on invoking function URLs.
+priv const URL: str = r#"{"version":"2.0","routeKey":"$default","rawPath":"/my/path","rawQueryString":"parameter1=value1&parameter1=value2&parameter2=value",
+ "cookies":["cookie1","cookie2"],"headers":{"header1":"value1","header2":"value1,value2"},
+ "queryStringParameters":{"parameter1":"value1,value2","parameter2":"value"},
+ "requestContext":{"accountId":"123456789012","apiId":"<urlid>","authentication":null,
+  "authorizer":{"iam":{"accessKey":"AKIA...","accountId":"111122223333","callerId":"AIDA...","cognitoIdentity":null,"principalOrgId":null,"userArn":"arn:aws:iam::111122223333:user/example-user","userId":"AIDA..."}},
+  "domainName":"<url-id>.lambda-url.us-west-2.on.aws","domainPrefix":"<url-id>",
+  "http":{"method":"POST","path":"/my/path","protocol":"HTTP/1.1","sourceIp":"123.123.123.123","userAgent":"agent"},
+  "requestId":"id","routeKey":"$default","stage":"$default","time":"12/Mar/2020:19:03:58 +0000","timeEpoch":1583348638390},
+ "body":"Hello from client!","pathParameters":null,"isBase64Encoded":false,"stageVariables":null}"#
+
+test "an HTTP API's request" {
+    let request = std.json.decode<Request>(API)?
+    assert request.raw_path == "/my/path" && request.raw_query_string == .Some("parameter1=value1&parameter1=value2&parameter2=value")
+    assert request.cookies is .Some(cookies) && cookies == ["cookie1", "cookie2"]
+    assert request.query_string_parameters is .Some(query) && query.lookup("parameter1") == .Some("value1,value2")
+    assert request.path_parameters is .Some(path) && path.lookup("parameter1") == .Some("value1")
+    assert request.stage_variables is .Some(stage) && stage.map.len() == 2
+    let context = request.request_context.clone()
+    assert context.http.method == "POST" && context.http.source_ip == .Some("192.0.2.1") && context.time_epoch == .Some(1_583_348_638_390)
+    assert context.authentication is .Some(auth) && auth.client_cert is .Some(cert) && cert.subject_dn == .Some("www.example.com")
+    let .Some(authorizer) = context.authorizer else { fail std.Malformed { at: 0 } }
+    assert authorizer.iam is .None && authorizer.lambda is .None
+    assert authorizer.jwt is .Some(jwt) && jwt.scopes is .Some(scopes) && scopes == ["scope1", "scope2"]
+    assert authorizer.jwt is .Some(token) && token.claims is .Some(claims) && claims.decode<Map<str, str>>()?.lookup("claim2") == .Some("value2")
+}
+
+test "a function URL's request" {
+    let request = std.json.decode<Request>(URL)?
+    assert request.body == .Some("Hello from client!") && request.is_base64_encoded == .Some(false)
+    assert request.path_parameters is .None && request.stage_variables is .None && request.request_context.authentication is .None
+    let .Some(authorizer) = request.request_context.authorizer else { fail std.Malformed { at: 0 } }
+    assert authorizer.jwt is .None && authorizer.iam is .Some(iam) && iam.user_arn == .Some("arn:aws:iam::111122223333:user/example-user")
+}
+
+test "a Lambda authorizer's context is whatever it returned" {
+    let authorizer = std.json.decode<Authorizer>(r#"{"lambda":{"numberKey":1,"mapKey":{"a":[true]}}}"#)?
+    assert authorizer.lambda is .Some(context) && context.text == r#"{"numberKey":1,"mapKey":{"a":[true]}}"#
+}
+
+test "a null header, parameter or stage variable is missing" {
+    let request = std.json.decode<Request>(r#"{"rawPath":"/","requestContext":{"http":{"method":"GET"}},"headers":{"A":null,"b":"1"},"queryStringParameters":{"q":null},"pathParameters":{"p":null},"stageVariables":{"s":null}}"#)?
+    assert request.header("a") is .None && request.header("B") == .Some("1")
+    assert request.query_string_parameters is .Some(query) && query.lookup("q") is .None
+    assert request.path_parameters is .Some(path) && path.lookup("p") is .None
+    assert request.stage_variables is .Some(stage) && stage.lookup("s") is .None
+}
+
+test "headers are found in any case" {
+    let request = std.json.decode<Request>(API)?
+    assert request.header("HEADER2") == .Some("value1,value2") && request.header("header") is .None
+    request.headers = .None
+    assert request.header("header1") is .None
+}
+
+test "a body is bytes however it was sent" {
+    let request = std.json.decode<Request>(API)?
+    assert request.body_bytes()?.to_str()? == "Hello from Lambda"
+    request.is_base64_encoded = .Some(true)
+    request.body = .Some("AP8Q")
+    assert request.body_bytes()?.view_of() == [0u8, 255, 16]
+    request.body = .Some("not base64!")
+    assert (try request.body_bytes()) is .Err(error) && error.kind == "InvalidEvent"
+    request.body = .None
+    assert request.body_bytes()?.is_empty()
+}
+
+test "responses in format 2.0" {
+    assert std.json.encode(Response.json(true)) == r#"{"statusCode":200,"headers":{"content-type":"application/json"},"body":"true","isBase64Encoded":false}"#
+    assert std.json.encode(Response.text(404, "no")) == r#"{"statusCode":404,"headers":{"content-type":"text/plain; charset=utf-8"},"body":"no","isBase64Encoded":false}"#
+    assert std.json.encode(Response.bytes("image/png", [0u8, 255, 16])) == r#"{"statusCode":200,"headers":{"content-type":"image/png"},"body":"AP8Q","isBase64Encoded":true}"#
+    assert std.json.encode(Response { status: 204, cookies: ["a=1"] }) == r#"{"statusCode":204,"cookies":["a=1"],"body":"","isBase64Encoded":false}"#
+}
+
+namespace lambda.rest
+
+/// From AWS's page on Lambda proxy integrations for REST APIs.
+priv const PROXY: str = r#"{"resource":"/my/path","path":"/my/path","httpMethod":"GET",
+ "headers":{"header1":"value1","header2":"value2","header3":"value1,value2"},
+ "multiValueHeaders":{"header1":["value1"],"header2":["value1","value2"],"header3":["value1,value2"]},
+ "queryStringParameters":{"parameter1":"value1","parameter2":"value2","parameter3":"value1,value2"},
+ "multiValueQueryStringParameters":{"parameter1":["value1"],"parameter2":["value1","value2"],"parameter3":["value1,value2"]},
+ "requestContext":{"accountId":"123456789012","apiId":"id","authorizer":{"claims":null,"scopes":null},
+  "domainName":"id.execute-api.us-east-1.amazonaws.com","domainPrefix":"id","extendedRequestId":"request-id","httpMethod":"GET",
+  "identity":{"accessKey":null,"accountId":null,"caller":null,"cognitoAuthenticationProvider":null,"cognitoAuthenticationType":null,"cognitoIdentityId":null,"cognitoIdentityPoolId":null,"principalOrgId":null,"sourceIp":"IP","user":null,"userAgent":"user-agent","userArn":null,
+   "clientCert":{"clientCertPem":"CERT_CONTENT","subjectDN":"www.example.com","issuerDN":"Example issuer","serialNumber":"a1:a1:a1:a1:a1:a1:a1:a1:a1:a1:a1:a1:a1:a1:a1:a1","validity":{"notBefore":"May 28 12:30:02 2019 GMT","notAfter":"Aug  5 09:36:04 2021 GMT"}}},
+  "path":"/my/path","protocol":"HTTP/1.1","requestId":"id=","requestTime":"04/Mar/2020:19:15:17 +0000","requestTimeEpoch":1583349317135,"resourceId":null,"resourcePath":"/my/path","stage":"$default"},
+ "pathParameters":null,"stageVariables":null,"body":"Hello from Lambda!","isBase64Encoded":false}"#
+
+test "a REST API's request" {
+    let request = std.json.decode<Request>(PROXY)?
+    assert request.http_method == "GET" && request.path == "/my/path" && request.version is .None
+    assert request.multi_value_headers is .Some(all) && all.lookup("header2") is .Some(values) && values == ["value1", "value2"]
+    assert request.multi_value_query_string_parameters is .Some(query) && query.map.len() == 3
+    assert request.path_parameters is .None && request.header("Header3") == .Some("value1,value2")
+    assert request.body_bytes()?.to_str()? == "Hello from Lambda!"
+    let .Some(context) = request.request_context else { fail std.Malformed { at: 0 } }
+    assert context.request_time_epoch == .Some(1_583_349_317_135) && context.resource_id is .None && context.stage == .Some("$$default")
+    assert context.authorizer is .Some(authorizer) && authorizer.text == r#"{"claims":null,"scopes":null}"#
+    assert context.identity is .Some(identity) && identity.source_ip == .Some("IP") && identity.user is .None
+    assert context.identity is .Some(caller) && caller.client_cert is .Some(cert) && cert.validity is .Some(dates) && dates.not_after == .Some("Aug  5 09:36:04 2021 GMT")
+}
+
+test "a null entry is missing from every map of a REST request" {
+    let request = std.json.decode<Request>(r#"{"httpMethod":"GET","path":"/","headers":{"a":null},"multiValueHeaders":{"a":null,"b":["1"]},"queryStringParameters":{"q":null},"multiValueQueryStringParameters":{"q":null},"pathParameters":{"p":null},"stageVariables":{"s":null}}"#)?
+    assert request.header("a") is .None
+    assert request.multi_value_headers is .Some(all) && all.lookup("a") is .None && all.lookup("b") is .Some(one) && one == ["1"]
+    assert request.query_string_parameters is .Some(query) && query.lookup("q") is .None
+    assert request.multi_value_query_string_parameters is .Some(queries) && queries.lookup("q") is .None
+    assert request.path_parameters is .Some(path) && path.lookup("p") is .None
+    assert request.stage_variables is .Some(stage) && stage.lookup("s") is .None
+}
+
+test "responses in format 1.0" {
+    assert std.json.encode(Response.json("hi")) == r#"{"statusCode":200,"headers":{"content-type":"application/json"},"body":"\"hi\"","isBase64Encoded":false}"#
+    assert std.json.encode(Response.text(400, "")) == r#"{"statusCode":400,"headers":{"content-type":"text/plain; charset=utf-8"},"body":"","isBase64Encoded":false}"#
+    assert Response.bytes("image/png", [0u8, 255, 16]).body == "AP8Q"
+    let response = Response { body: "ok" }
+    response.multi_value_headers.insert("set-cookie", ["a=1", "b=2"])
+    assert std.json.encode(response) == r#"{"statusCode":200,"multiValueHeaders":{"set-cookie":["a=1","b=2"]},"body":"ok","isBase64Encoded":false}"#
+}

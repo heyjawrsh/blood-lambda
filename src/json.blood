@@ -1,0 +1,27 @@
+/// JSON whose shape only the sender knows.
+namespace lambda
+
+/// Any JSON value, kept as the exact text that arrived, so nothing in it is lost or rounded.
+@std.Json(transparent)
+@derive(std.Json)
+pub struct Json {
+    @std.Json(raw)
+    pub text: str
+}
+
+/// Reads the value as a `T`. A mismatch is the same `InvalidEvent` that [[run_json]] reports.
+pub fn Json.decode<T: std.Json>(j: Json) -> T fails { Error } {
+    std.json.decode<T>(j.text) catch { bad => fail Error { kind: "InvalidEvent", message: bad.format() } }
+}
+
+/// Named values, such as headers. AWS may send null for one, and [[Entries.lookup]] treats that as
+/// missing.
+@std.Json(transparent)
+@derive(std.Json)
+pub struct Entries<T> {
+    pub map: Map<str, Option<T>>
+}
+
+pub fn Entries.lookup<T: std.Clone>(e: Entries<T>, name: str) -> Option<T> {
+    e.map.lookup(name) ?? .None
+}

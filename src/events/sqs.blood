@@ -1,0 +1,56 @@
+/// Messages from an Amazon SQS queue, and the answer that retries only some of them.
+///
+/// As in every event here, a field is required only when the event means nothing without it. AWS may
+/// leave out or null the others.
+namespace lambda.sqs
+
+@std.Json(rename_all: "PascalCase")
+@derive(std.Json)
+pub struct Event {
+    pub records: Vec<Record>
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct Record {
+    pub message_id: str
+    pub body: str
+    pub receipt_handle: Option<str>
+    /// What SQS records about the message, such as `SentTimestamp`, `ApproximateReceiveCount` and, from a
+    /// FIFO queue, `MessageGroupId`. SQS sends counts and times as text.
+    pub attributes: Option<lambda.Entries<str>>
+    pub message_attributes: Option<lambda.Entries<MessageAttribute>>
+    pub md5_of_body: Option<str>
+    pub md5_of_message_attributes: Option<str>
+    pub event_source: Option<str>
+    @std.Json(rename: "eventSourceARN") pub event_source_arn: Option<str>
+    pub aws_region: Option<str>
+}
+
+/// An attribute the sender added.
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct MessageAttribute {
+    /// `String`, `Number` or `Binary`, with an optional label such as `Number.cents`.
+    pub data_type: Option<str>
+    pub string_value: Option<str>
+    /// Base64.
+    pub binary_value: Option<str>
+    pub string_list_values: Option<Vec<str>>
+    pub binary_list_values: Option<Vec<str>>
+}
+
+/// Names the messages to retry. SQS deletes the rest. The queue's trigger must have
+/// `ReportBatchItemFailures` turned on.
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct BatchResponse {
+    pub batch_item_failures: Vec<BatchItemFailure> = []
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct BatchItemFailure {
+    /// The [[Record]]'s `message_id`.
+    pub item_identifier: str
+}

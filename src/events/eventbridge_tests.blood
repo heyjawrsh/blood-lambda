@@ -1,0 +1,34 @@
+namespace lambda.eventbridge
+
+/// From AWS's EventBridge event structure page.
+priv const STACK: str = r#"{"version":"0","source":"aws.cloudformation","account":"123456789012","id":"12345678-1234-1234-1234-111122223333","region":"us-east-1",
+ "detail-type":"CloudFormation Stack Status Change","time":"2022-04-31T17:00:00Z",
+ "resources":["arn:aws:cloudformation:us-east-1:123456789012:stack/teststack"],
+ "detail":{"stack-id":"arn:aws:cloudformation:us-west-1:123456789012:stack/teststack","status-details":{"status":"CREATE_COMPLETE","status-reason":""}}}"#
+
+@derive(std.Json)
+priv struct StackChange { @std.Json(rename: "stack-id") stack_id: str }
+
+test "an event and its detail" {
+    let event = std.json.decode<Event>(STACK)?
+    assert event.source == "aws.cloudformation" && event.detail_type == "CloudFormation Stack Status Change"
+    assert event.id == .Some("12345678-1234-1234-1234-111122223333") && event.aws_region == .Some("us-east-1")
+    assert event.resources is .Some(arns) && arns == ["arn:aws:cloudformation:us-east-1:123456789012:stack/teststack"]
+    assert event.replay_name is .None
+    assert event.detail.decode<StackChange>()?.stack_id == "arn:aws:cloudformation:us-west-1:123456789012:stack/teststack"
+}
+
+/// From AWS's page on EC2 instance state changes. It has no `version`.
+priv const INSTANCE: str = r#"{"id":"7bf73129-1428-4cd3-a780-95db273d1602","detail-type":"EC2 Instance State-change Notification","source":"aws.ec2","account":"123456789012","time":"2021-11-11T21:29:54Z","region":"us-east-1",
+ "resources":["arn:aws:ec2:us-east-1:123456789012:instance/i-1234567890abcdef0"],"detail":{"instance-id":"i-1234567890abcdef0","state":"pending"}}"#
+
+test "an EC2 instance changed state" {
+    let event = std.json.decode<Event>(INSTANCE)?
+    assert event.source == "aws.ec2" && event.version is .None && event.time == .Some("2021-11-11T21:29:54Z")
+    assert event.detail.decode<Map<str, str>>()?.lookup("state") == .Some("pending")
+}
+
+test "a replayed event names its replay" {
+    let event = std.json.decode<Event>(r#"{"source":"shop","detail-type":"Order","detail":7,"replay-name":"march"}"#)?
+    assert event.replay_name == .Some("march") && event.detail.text == "7" && event.time is .None
+}
