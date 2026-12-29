@@ -1,6 +1,8 @@
 #!/bin/sh
-# Builds examples/probe twice: dist/macos-arm64/probe with the Blood on this machine, and
-# dist/linux-arm64/bootstrap in a Linux container. Run it from the repository root.
+# Builds examples/probe and examples/events twice: for macOS with the Blood on this machine, and for
+# Linux in a container. Run it from the repository root. It writes
+#   dist/macos-arm64/probe      dist/linux-arm64/bootstrap
+#   dist/macos-arm64/events-probe   dist/linux-arm64/events-bootstrap
 set -eu
 
 die() { echo "build-probe: $1" >&2; exit 1; }
@@ -20,14 +22,24 @@ docker info >/dev/null 2>&1 || die "docker is installed but not running"
 root=$PWD
 unset BLOOD_CACHE_DIR BLOOD_DB BLOOD_PKG_CACHE
 export XDG_CACHE_HOME="$root/.cache"
+
+# Two runs at once would delete the copy under each other.
+mkdir -p .cache
+mkdir .cache/lock 2>/dev/null || die "another build is running; if none is, remove .cache/lock"
+trap 'rmdir "$root/.cache/lock"' EXIT
+
 rm -rf .cache/src
 mkdir -p .cache/src dist/macos-arm64 dist/linux-arm64
 cp -R workspace.blood package.blood src examples .cache/src/
 
-(cd ".cache/src" >/dev/null && "$blood" build probe.main -o "$root/dist/macos-arm64/probe")
+(
+    cd ".cache/src" >/dev/null
+    "$blood" build probe.main -o "$root/dist/macos-arm64/probe"
+    "$blood" build events.main -o "$root/dist/macos-arm64/events-probe"
+)
 
 image=blood-lambda-builder-al2023:0.0.26
 docker build -q --platform linux/arm64 -t "$image" - < scripts/linux.Dockerfile >/dev/null || die "the builder image failed to build"
 docker run --rm --platform linux/arm64 --network none --name "blood-lambda-builder-$$" \
     -v "$root/.cache/src:/src:ro" -v "$root/dist/linux-arm64:/out" \
-    "$image" blood build probe.main -o /out/bootstrap
+    "$image" sh -ec "blood build probe.main -o /out/bootstrap; blood build events.main -o /out/events-bootstrap"

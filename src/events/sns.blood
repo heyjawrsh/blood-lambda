@@ -1,0 +1,41 @@
+/// Notifications from an Amazon SNS topic.
+namespace lambda.sns
+
+@std.Json(rename_all: "PascalCase")
+@derive(std.Json)
+pub struct Event {
+    pub records: Vec<Record>
+}
+
+@std.Json(rename_all: "PascalCase")
+@derive(std.Json)
+pub struct Record {
+    pub sns: Notification
+    pub event_version: Option<str>
+    pub event_subscription_arn: Option<str>
+    pub event_source: Option<str>
+}
+
+@std.Json(rename_all: "PascalCase")
+@derive(std.Json)
+pub struct Notification {
+    pub message: str
+    pub message_id: Option<str>
+    pub topic_arn: Option<str>
+    pub subject: Option<str>
+    pub timestamp: Option<str>
+    pub message_attributes: Option<lambda.Entries<MessageAttribute>>
+    @std.Json(rename: "Type") pub kind: Option<str>
+    pub signature_version: Option<str>
+    pub signature: Option<str>
+    /// AWS spells the end of this name and the next both `URL` and `Url`. Either is read.
+    @std.Json(rename: "SigningCertURL", alias: "SigningCertUrl") pub signing_cert_url: Option<str>
+    @std.Json(rename: "UnsubscribeURL", alias: "UnsubscribeUrl") pub unsubscribe_url: Option<str>
+}
+
+@derive(std.Json)
+pub struct MessageAttribute {
+    /// `String`, `String.Array`, `Number` or `Binary`.
+    @std.Json(rename: "Type") pub kind: Option<str>
+    @std.Json(rename: "Value") pub value: Option<str>
+}

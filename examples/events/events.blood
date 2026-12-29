@@ -1,0 +1,60 @@
+/// A handler for each typed event, picked by `PROBE_EVENT`. Most answer with the event they decoded, so
+/// the answer shows what the types kept. `unmodeled.json` lists what they leave out.
+namespace events
+
+pub fn main() -> u8 {
+    provide { lambda.Host } {
+        let kind = std.sys.Env.var("PROBE_EVENT") ?? ""
+        match kind {
+            "sqs" => lambda.run_json<lambda.sqs.Event, lambda.sqs.Event> { event, _ => .Ok(event.clone()) },
+            "sqs_batch" => lambda.run_json<lambda.sqs.Event, lambda.sqs.BatchResponse> { event, _ => .Ok(retry_failed(event)) },
+            "sns" => lambda.run_json<lambda.sns.Event, lambda.sns.Event> { event, _ => .Ok(event.clone()) },
+            "s3" => lambda.run_json<lambda.s3.Event, lambda.s3.Event> { event, _ => .Ok(event.clone()) },
+            "eventbridge" => lambda.run_json<lambda.eventbridge.Event, lambda.eventbridge.Event> { event, _ => .Ok(event.clone()) },
+            "apigw_rest" => lambda.run_json<lambda.rest.Request, lambda.rest.Response> { request, _ => try answer_rest(request) },
+            "apigw_http" | "function_url" => lambda.run_json<lambda.http.Request, lambda.http.Response> { request, _ => try answer_http(request) },
+            _ => lambda.fail_init(lambda.Error { kind: "InitFailed", message: "PROBE_EVENT is not a known event: \"$kind\"" }),
+        }
+    }
+}
+
+priv fn retry_failed(event: lambda.sqs.Event) -> lambda.sqs.BatchResponse {
+    lambda.sqs.BatchResponse {
+        batch_item_failures: [
+            lambda.sqs.BatchItemFailure { item_identifier: record.message_id.clone() }
+            for record in event.records if record.body == "fail"
+        ],
+    }
+}
+
+priv fn answer_rest(request: lambda.rest.Request) -> lambda.rest.Response fails { lambda.Error } {
+    let response = lambda.rest.Response.json(request)
+    match param(request.query_string_parameters, "mode") {
+        "status" => response.status = status_code(request.query_string_parameters)?,
+        "base64" => response = lambda.rest.Response.bytes("application/octet-stream", request.body_bytes()?),
+        "multi" => response.multi_value_headers.insert("set-cookie", ["a=1", "b=2"]),
+        _ => {}
+    }
+    response
+}
+
+priv fn answer_http(request: lambda.http.Request) -> lambda.http.Response fails { lambda.Error } {
+    let response = lambda.http.Response.json(request)
+    match param(request.query_string_parameters, "mode") {
+        "status" => response.status = status_code(request.query_string_parameters)?,
+        "base64" => response = lambda.http.Response.bytes("application/octet-stream", request.body_bytes()?),
+        "cookies" => response.cookies = ["a=1", "b=2"],
+        _ => {}
+    }
+    response
+}
+
+priv fn param(params: Option<lambda.Entries<str>>, name: str) -> str {
+    if params is .Some(found) { found.lookup(name) ?? "" } else { "" }
+}
+
+priv fn status_code(params: Option<lambda.Entries<str>>) -> u16 fails { lambda.Error } {
+    let code = std.num.parse_u64(param(params, "code")) ?? std.u64.MAX
+    if code > 65535 { fail lambda.Error { kind: "InvalidEvent", message: "code is not a status code" } }
+    code.to_u16()
+}

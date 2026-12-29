@@ -1,0 +1,262 @@
+/// Payload format 2.0: API Gateway HTTP APIs and Lambda function URLs. A function URL sends the same
+/// shape with less in it: `path_parameters`, `stage_variables` and `authentication` are always null, and
+/// `iam` is the only authorizer.
+namespace lambda.http
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct Request {
+    pub raw_path: str
+    pub request_context: RequestContext
+    pub version: Option<str>
+    pub route_key: Option<str>
+    pub raw_query_string: Option<str>
+    pub cookies: Option<Vec<str>>
+    /// Names are in lower case, and repeated headers are joined with commas. See [[Request.header]].
+    pub headers: Option<lambda.Entries<str>>
+    pub query_string_parameters: Option<lambda.Entries<str>>
+    pub path_parameters: Option<lambda.Entries<str>>
+    pub stage_variables: Option<lambda.Entries<str>>
+    /// Text, or base64 when `is_base64_encoded` says so. [[Request.body_bytes]] handles both.
+    pub body: Option<str>
+    pub is_base64_encoded: Option<bool>
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct RequestContext {
+    pub http: Http
+    pub account_id: Option<str>
+    pub api_id: Option<str>
+    pub authentication: Option<Authentication>
+    pub authorizer: Option<Authorizer>
+    pub domain_name: Option<str>
+    pub domain_prefix: Option<str>
+    pub request_id: Option<str>
+    pub route_key: Option<str>
+    pub stage: Option<str>
+    pub time: Option<str>
+    /// Milliseconds since 1970.
+    pub time_epoch: Option<u64>
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct Http {
+    pub method: str
+    pub path: Option<str>
+    pub protocol: Option<str>
+    pub source_ip: Option<str>
+    pub user_agent: Option<str>
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct Authentication {
+    pub client_cert: Option<ClientCert>
+}
+
+/// The certificate a client showed for mutual TLS.
+@derive(std.Json)
+pub struct ClientCert {
+    @std.Json(rename: "clientCertPem") pub pem: Option<str>
+    @std.Json(rename: "subjectDN") pub subject_dn: Option<str>
+    @std.Json(rename: "issuerDN") pub issuer_dn: Option<str>
+    @std.Json(rename: "serialNumber") pub serial_number: Option<str>
+    pub validity: Option<Validity>
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct Validity {
+    pub not_before: Option<str>
+    pub not_after: Option<str>
+}
+
+/// Who the caller is, from whichever authorizer the route uses.
+@derive(std.Json)
+pub struct Authorizer {
+    pub jwt: Option<Jwt>
+    pub iam: Option<Iam>
+    /// The context a Lambda authorizer returned.
+    pub lambda: Option<lambda.Json>
+}
+
+@derive(std.Json)
+pub struct Jwt {
+    pub claims: Option<lambda.Json>
+    pub scopes: Option<Vec<str>>
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct Iam {
+    pub access_key: Option<str>
+    pub account_id: Option<str>
+    pub caller_id: Option<str>
+    pub cognito_identity: Option<lambda.Json>
+    pub principal_org_id: Option<str>
+    pub user_arn: Option<str>
+    pub user_id: Option<str>
+}
+
+/// The first header called `name`, in any case.
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    if r.headers is .Some(headers) { find_header(headers, name) } else { .None }
+}
+
+/// The body as bytes, decoded first if it came as base64. No body is no bytes.
+pub fn Request.body_bytes(r: Request) -> std.bytes.Bytes fails { lambda.Error } {
+    decode_body(r.body, r.is_base64_encoded)?
+}
+
+priv fn find_header(headers: lambda.Entries<str>, name: str) -> Option<str> {
+    for key in headers.map.keys_view() {
+        if std.bytes.eq_ignore_ascii_case(key, 0, key.len(), name) { return headers.lookup(key) }
+    }
+    .None
+}
+
+priv fn decode_body(body: Option<str>, encoded: Option<bool>) -> std.bytes.Bytes fails { lambda.Error } {
+    let text = body ?? ""
+    if !(encoded ?? false) { return std.bytes.Bytes.from_vec(std.bytes.of_str(text)) }
+    let bytes = std.enc.base64_decode_vec(text, .Standard) catch {
+        std.Malformed { .. } => fail lambda.Error { kind: "InvalidEvent", message: "the body is not valid base64" }
+    }
+    std.bytes.Bytes.from_vec(move bytes)
+}
+
+priv fn content_type(value: str) -> Map<str, str> {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("content-type", value.clone())
+    headers
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct Response {
+    @std.Json(rename: "statusCode") pub status: u16 = 200
+    @std.Json(omit_empty) pub headers: Map<str, str> = Map.new()
+    /// Each becomes its own `set-cookie` header, such as `id=7; Max-Age=60`.
+    @std.Json(omit_empty) pub cookies: Vec<str> = []
+    pub body: str = ""
+    pub is_base64_encoded: bool = false
+}
+
+/// A 200 whose body is `value` as JSON.
+pub fn Response.json<T: std.Json>(value: T) -> Response {
+    Response { headers: content_type("application/json"), body: std.json.encode(value) }
+}
+
+pub fn Response.text(status: u16, body: str) -> Response {
+    Response { status, headers: content_type("text/plain; charset=utf-8"), body: body.clone() }
+}
+
+/// A 200 whose body is binary, such as an image.
+pub fn Response.bytes(mime: str, body: [u8]) -> Response {
+    Response { headers: content_type(mime), body: std.enc.base64_str(body, .Standard), is_base64_encoded: true }
+}
+
+/// Payload format 1.0: API Gateway REST APIs, and HTTP APIs set to that format.
+namespace lambda.rest
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct Request {
+    pub http_method: str
+    pub path: str
+    pub version: Option<str>
+    pub resource: Option<str>
+    /// One value for each header. `multi_value_headers` has them all. See [[Request.header]].
+    pub headers: Option<lambda.Entries<str>>
+    pub multi_value_headers: Option<lambda.Entries<Vec<str>>>
+    pub query_string_parameters: Option<lambda.Entries<str>>
+    pub multi_value_query_string_parameters: Option<lambda.Entries<Vec<str>>>
+    pub path_parameters: Option<lambda.Entries<str>>
+    pub stage_variables: Option<lambda.Entries<str>>
+    pub request_context: Option<RequestContext>
+    /// Text, or base64 when `is_base64_encoded` says so. [[Request.body_bytes]] handles both.
+    pub body: Option<str>
+    pub is_base64_encoded: Option<bool>
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct RequestContext {
+    pub account_id: Option<str>
+    pub api_id: Option<str>
+    /// Cognito puts `claims` here, and a Lambda authorizer puts `principalId` and its own context.
+    pub authorizer: Option<lambda.Json>
+    pub deployment_id: Option<str>
+    pub domain_name: Option<str>
+    pub domain_prefix: Option<str>
+    pub extended_request_id: Option<str>
+    pub http_method: Option<str>
+    pub identity: Option<Identity>
+    pub path: Option<str>
+    pub protocol: Option<str>
+    pub request_id: Option<str>
+    pub request_time: Option<str>
+    /// Milliseconds since 1970.
+    pub request_time_epoch: Option<u64>
+    pub resource_id: Option<str>
+    pub resource_path: Option<str>
+    pub stage: Option<str>
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct Identity {
+    pub access_key: Option<str>
+    pub account_id: Option<str>
+    pub api_key: Option<str>
+    pub api_key_id: Option<str>
+    pub caller: Option<str>
+    pub client_cert: Option<lambda.http.ClientCert>
+    pub cognito_authentication_provider: Option<str>
+    pub cognito_authentication_type: Option<str>
+    pub cognito_identity_id: Option<str>
+    pub cognito_identity_pool_id: Option<str>
+    pub principal_org_id: Option<str>
+    pub source_ip: Option<str>
+    pub user: Option<str>
+    pub user_agent: Option<str>
+    pub user_arn: Option<str>
+    pub vpc_id: Option<str>
+    pub vpce_id: Option<str>
+}
+
+/// The first header called `name`, in any case.
+pub fn Request.header(r: Request, name: str) -> Option<str> {
+    if r.headers is .Some(headers) { lambda.http.find_header(headers, name) } else { .None }
+}
+
+/// The body as bytes, decoded first if it came as base64. No body is no bytes.
+pub fn Request.body_bytes(r: Request) -> std.bytes.Bytes fails { lambda.Error } {
+    lambda.http.decode_body(r.body, r.is_base64_encoded)?
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct Response {
+    @std.Json(rename: "statusCode") pub status: u16 = 200
+    @std.Json(omit_empty) pub headers: Map<str, str> = Map.new()
+    /// For a header sent more than once, such as `set-cookie`.
+    @std.Json(omit_empty) pub multi_value_headers: Map<str, Vec<str>> = Map.new()
+    pub body: str = ""
+    pub is_base64_encoded: bool = false
+}
+
+/// A 200 whose body is `value` as JSON.
+pub fn Response.json<T: std.Json>(value: T) -> Response {
+    Response { headers: lambda.http.content_type("application/json"), body: std.json.encode(value) }
+}
+
+pub fn Response.text(status: u16, body: str) -> Response {
+    Response { status, headers: lambda.http.content_type("text/plain; charset=utf-8"), body: body.clone() }
+}
+
+/// A 200 whose body is binary, such as an image. The API needs a matching binary media type.
+pub fn Response.bytes(mime: str, body: [u8]) -> Response {
+    Response { headers: lambda.http.content_type(mime), body: std.enc.base64_str(body, .Standard), is_base64_encoded: true }
+}

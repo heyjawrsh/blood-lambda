@@ -1,0 +1,116 @@
+/// Amazon S3 event notifications.
+namespace lambda.s3
+
+@std.Json(rename_all: "PascalCase")
+@derive(std.Json)
+pub struct Event {
+    pub records: Vec<Record>
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct Record {
+    /// Such as `ObjectCreated:Put`.
+    pub event_name: str
+    pub s3: Entity
+    pub event_version: Option<str>
+    pub event_source: Option<str>
+    pub aws_region: Option<str>
+    pub event_time: Option<str>
+    pub user_identity: Option<Identity>
+    pub request_parameters: Option<RequestParameters>
+    /// The request's ids, `x-amz-request-id` and `x-amz-id-2`, for AWS Support.
+    pub response_elements: Option<lambda.Entries<str>>
+    /// `ObjectRestore:Completed` only.
+    pub glacier_event_data: Option<GlacierEventData>
+    /// `ObjectRetention:Put` only.
+    pub object_retention_event_data: Option<ObjectRetentionEventData>
+    /// Multipart uploads only.
+    pub multipart_upload_event_data: Option<MultipartUploadEventData>
+    /// AWS names this block and the next three for some events, but does not give their fields.
+    pub replication_event_data: Option<lambda.Json>
+    pub intelligent_tiering_event_data: Option<lambda.Json>
+    pub lifecycle_event_data: Option<lambda.Json>
+    pub object_annotation: Option<lambda.Json>
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct Identity {
+    pub principal_id: Option<str>
+}
+
+@derive(std.Json)
+pub struct RequestParameters {
+    @std.Json(rename: "sourceIPAddress") pub source_ip_address: Option<str>
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct Entity {
+    pub bucket: Bucket
+    pub object: Object
+    pub s3_schema_version: Option<str>
+    pub configuration_id: Option<str>
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct Bucket {
+    pub name: str
+    pub owner_identity: Option<Identity>
+    pub arn: Option<str>
+    pub aws_generated_tags: Option<lambda.Entries<str>>
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct Object {
+    /// URL encoded, with `+` for a space: `red flower.jpg` arrives as `red+flower.jpg`.
+    pub key: str
+    /// Bytes. A deleted object has none.
+    pub size: Option<u64>
+    @std.Json(rename: "eTag") pub etag: Option<str>
+    pub version_id: Option<str>
+    /// Orders the puts and deletes of one key. Pad the shorter value with zeros on the left first.
+    pub sequencer: Option<str>
+    pub has_object_annotation: Option<bool>
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct GlacierEventData {
+    pub restore_event_data: Option<RestoreEventData>
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct RestoreEventData {
+    pub lifecycle_restoration_expiry_time: Option<str>
+    pub lifecycle_restore_storage_class: Option<str>
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct ObjectRetentionEventData {
+    pub mode: Option<str>
+    pub retain_until_date: Option<str>
+    pub event_hold: Option<str>
+    pub event_hold_duration: Option<HoldDuration>
+}
+
+/// One of the two is set.
+@derive(Copy, std.Json)
+pub struct HoldDuration {
+    pub days: Option<u64>
+    pub years: Option<u64>
+}
+
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct MultipartUploadEventData {
+    pub upload_id: Option<str>
+    pub part_number: Option<u64>
+    pub part_size: Option<u64>
+    @std.Json(rename: "partETag") pub part_etag: Option<str>
+}
