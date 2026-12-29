@@ -285,12 +285,16 @@ class FakeApi:
         if request.method == "GET" and request.target == NEXT:
             return self.answer_next(connection)
         status, body = self.judge(request)
+        self.before_reply(connection, request)
         reason = {202: "Accepted", 400: "Bad Request", 404: "Not Found", 500: "Internal Server Error"}
         connection.sock.sendall(
             b"HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n%s"
             % (status, reason[status].encode(), len(body), body)
         )
         return True
+
+    def before_reply(self, connection, request):
+        """A hook for streamapi.py."""
 
     def judge(self, request):
         accepted = (202, b'{"status":"OK"}')
@@ -352,6 +356,8 @@ class Session:
     Use as a context manager: the process and the server are gone afterwards.
     """
 
+    api_class = FakeApi
+
     FUNCTION_ENV = {
         # configuration-envvars.html, "Defined runtime environment variables".
         "AWS_LAMBDA_FUNCTION_NAME": "probe-function",
@@ -363,7 +369,7 @@ class Session:
     }
 
     def __init__(self, probe, env=None, without=()):
-        self.api = FakeApi()
+        self.api = self.api_class()
         self.output = collections.deque(maxlen=20)
         environment = {"PATH": "/usr/bin:/bin"}
         environment.update(self.FUNCTION_ENV)

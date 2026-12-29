@@ -1,6 +1,6 @@
 # Lambda runtime check
 
-This check decides whether a probe handler speaks the AWS Lambda runtime API correctly, and whether a second probe handles typed AWS events correctly. It treats both as black boxes and never looks at their source.
+This check decides whether a probe handler speaks the AWS Lambda runtime API correctly, whether a second probe handles typed AWS events correctly, and whether a third streams its responses correctly. It treats all of them as black boxes and never looks at their source.
 
 ## Run it
 
@@ -10,6 +10,8 @@ This check decides whether a probe handler speaks the AWS Lambda runtime API cor
 ./run.sh --bootstrap path/to/linux/bootstrap --section rie
 ./run.sh --events-probe path/to/macos/events-probe --unmodeled path/to/unmodeled.json --section events-fake
 ./run.sh --events-bootstrap path/to/linux/events-bootstrap --unmodeled path/to/unmodeled.json --section events-rie
+./run.sh --stream-probe path/to/macos/stream-probe --section stream-fake
+./run.sh --stream-bootstrap path/to/linux/stream-bootstrap --section stream-rie
 ./run.sh --prove
 ```
 
@@ -30,7 +32,9 @@ The exit status is 0 if every check passes, 1 if any check fails, and 2 if the c
 - `rie`: Docker, able to run `linux/arm64` containers. Takes a few seconds once the base image is there. The first run pulls `public.ecr.aws/lambda/provided:al2023`, about 190 MB.
 - `events-fake`: the same Mac. Takes a few seconds. It handles about 1,300 events, so a probe that opens a new connection for each call uses about 2,500 local ports. Wait half a minute between runs if you run it many times in a row.
 - `events-rie`: the same Docker setup, with one container per event kind. Takes under a minute.
-- `--prove`: all of the above, and network access to install Python in a temporary image. Takes about 10 minutes.
+- `stream-fake`: the same Mac. Takes about 15 seconds.
+- `stream-rie`: the same Docker setup, with three containers. Takes a few seconds.
+- `--prove`: all of the above, and network access to install Python in a temporary image. Takes about 15 minutes. Add `--section NAME` to prove one section.
 
 Ports are picked at run time. Containers are named `blood-lambda-check-...` and are removed at the end, also after Ctrl-C. The base image and Docker's build cache stay.
 
@@ -103,11 +107,122 @@ The HTTP kinds answer with a response object whose `body` is the typed echo as a
 
 `fixtures/` holds AWS's documented samples, one folder per kind. `source.json` next to them gives the page, the heading and the date. The values are AWS's. Only the white space was changed. `sqs_batch` uses the SQS samples; its own folder holds AWS's sample response.
 
+## Response streaming
+
+The stream probe answers every successful event with a streamed response. `stream-fake` reads that response off the raw socket: the headers, when each byte arrives, the chunk framing, the trailers, and when the connection closes. Failure messages start with the number of the rule.
+
+The request that carries a streamed response:
+
+- **T1.** It has `Lambda-Runtime-Function-Response-Mode: streaming` and `Transfer-Encoding: chunked`, and no `Content-Length`.
+- **T2.** The body is well-formed chunked encoding, up to the final empty line, with nothing after it.
+- **T3.** A `Trailer` header names both error trailers if they are sent. A response that did not fail has no trailers. No other trailer appears.
+- **T4.** It is the last request on its connection, and the connection closes within 5 seconds of the reply. The probe reads the reply before it asks for the next event.
+- **T5.** Bytes are sent when the handler writes them, not later.
+
+The operations:
+
+| Payload | Result |
+| --- | --- |
+| `{"op":"stream","parts":[...]}` | the parts, one write each. `b64` makes them base64, `gap_ms` adds a pause between them, `content_type` sets the content type, `http` adds an HTTP head, `fail` fails after the last part |
+| `{"op":"big","bytes":N,"chunk":C}` | N letters, C at a time. `gap_ms` and `gap_at` add one pause after `gap_at` bytes |
+| `{"op":"count"}` | `{"count":N}` as in the first probe |
+
+- **S1.** Without `http`, the body is the parts joined.
+- **S2.** With `http`, the content type is `application/vnd.awslambda.http-integration-response` and the body is a JSON head, exactly 8 null bytes, and the parts. The head is there even without parts.
+- **S3.** A failure after the first byte ends the response with the two error trailers. The second one is base64 of a JSON object. Nothing goes to the error endpoint. This is exact while both trailer lines are under 3,500 bytes. A longer message may be cut. A type that is too long on its own is not defined.
+- **S4.** A failure before the first byte is an ordinary call to the error endpoint. With only a head, or only empty parts, both ways are accepted.
+- **S5.** The process serves the next event after all of these.
+- **S6.** The parts arrive with the pauses between them.
+
+Inputs that these rules do not define may give any answer. There must be exactly one report, the framing must hold, and the process must keep serving.
+
+### Timing
+
+| Test | Pause | Passes if |
+| --- | --- | --- |
+| 4 parts, up to 64 KiB each | 500 ms | each part arrives at least 250 ms before the next, the first within 750 ms, and all of it within 2,700 ms |
+| 3 parts of 1 MiB | 1,500 ms | the same, with 750 ms, 1,500 ms and 5,400 ms |
+| `big` with a pause in the middle | 800 ms | the bytes before the pause arrive at least 400 ms before the rest, and within 720 ms |
+| `big` with the pause at the end | 800 ms | the last bytes arrive at least 400 ms before the end of the response |
+
+- A probe that holds data until the handler finishes sends everything at once, so the space between two parts is close to 0. Half the pause is far from both 0 and the full pause.
+- A probe that is one write late shows the right spaces except the last one.
+- A probe that runs the handler first and then plays the writes back sends its first part too late.
+- Each test gets three attempts and needs one good one. A busy machine can delay an honest probe once. A probe that buffers is wrong every time.
+- A delay of less than about half the pause is not seen.
+
+### What the emulator does with a streamed response
+
+AWS does not document this. The findings come from the emulator in `public.ecr.aws/lambda/provided:al2023`, with the correct stand-in. `stream-rie` expects the same answers from the probe, and `--prove` fails if they change. To see them, start the stand-in:
+
+```
+docker build --platform linux/arm64 -t blood-lambda-check-try -f standins/Dockerfile standins
+docker run --rm --platform linux/arm64 --name blood-lambda-check-try -p 127.0.0.1:19000:8080 \
+  -v "$PWD/standins/stream_good.py:/var/task/bootstrap:ro" \
+  -v "$PWD/standins/good.py:/var/task/good.py:ro" blood-lambda-check-try probe
+```
+
+Then, in another terminal:
+
+```
+URL=http://localhost:19000/2015-03-31/functions/function/invocations
+```
+
+- **The body arrives whole, at the end.** Nothing comes before the 3 seconds are over:
+  `curl -sN "$URL" -d '{"op":"stream","parts":["a","b","c","d"],"gap_ms":1000}'`
+- **The content type is lost.** The emulator guesses one from the bytes. This shows `text/plain`:
+  `curl -si "$URL" -d '{"op":"stream","parts":["a"],"content_type":"text/x-probe"}'`
+- **The HTTP head stays in the body** as JSON and 8 null bytes. It does not become a status or headers:
+  `curl -s "$URL" -d '{"op":"stream","parts":["a"],"http":{"status":201}}' | xxd`
+- **Both error trailers are dropped.** A failed stream looks like a success:
+  `curl -si "$URL" -d '{"op":"stream","parts":["a"],"fail":{"type":"T","message":"m"}}'`
+- **At most 6,291,556 bytes.** One more gives `Function.ResponseSizeTooLarge`:
+  `curl -s "$URL" -d '{"op":"big","bytes":6291557,"chunk":65536}'`
+- **There is no streaming invoke path.** This is a 404:
+  `curl -si http://localhost:19000/2021-11-15/functions/function/response-streaming-invocations -d '{}'`
+
+Add `-e AWS_LAMBDA_MAX_CONCURRENCY=1` to `docker run`, and the emulator takes its path for Lambda Managed Instances. The body still arrives whole, but more gets through:
+
+- **The content type and the response mode are passed on.** The second command above shows them.
+- **A failed stream gives the decoded error body** and an `Error-Type` header. The parts sent before it are dropped. The fourth command shows it. The type is passed on if it looks like `Function.Name`, and is `Runtime.Unknown` otherwise.
+- **An event is refused with `Runtime.Unavailable`** if the probe has not asked for one yet. It also happens for about half a second after a response of 20 MB, which is far over the limit. `stream-rie` sends no such response, and it tries a refused event again for 10 seconds.
+- **The probe gets an invocation id.** It need not send it back. A wrong one is refused.
+- **Without a `Trailer` header the error trailers are ignored**, and the failed stream looks like a success. Naming one of the two is enough for the emulator.
+- **With `PROBE_INIT_FAIL=1` the container exits**, so a failed startup is only checked in the default mode.
+
+In both modes, **trailers of more than 4,096 bytes are refused**: the emulator closes the connection. Lines of 4,093 bytes got through and 4,097 did not. The stand-in cuts its messages before that. This one does not:
+
+```
+docker run --rm --platform linux/arm64 --name blood-lambda-check-try -p 127.0.0.1:19000:8080 \
+  -v "$PWD/standins/stream_broken.py:/var/task/bootstrap:ro" \
+  -v "$PWD/standins/stream_good.py:/var/task/stream_good.py:ro" \
+  -v "$PWD/standins/good.py:/var/task/good.py:ro" \
+  -e STANDIN_BREAK=never-shortens-messages blood-lambda-check-try probe
+python3 -c 'import json; print(json.dumps({"op":"stream","parts":["a"],"fail":{"type":"T","message":"m"*2957}}))' \
+  | curl -si "$URL" -d @-
+```
+
+A probe needs nothing here beyond the rules above. A probe that breaks T4 by asking for the next event before it has the reply may have that request refused. It does not happen every time, so `stream-fake` has the check for it.
+
+### What only `stream-fake` shows
+
+`stream-fake` always runs the macOS program, never the Linux one. So the rules below are not proven for the Linux build.
+
+The emulator hides these:
+
+- when the bytes arrive (T5, S6)
+- whether the `Trailer` header names both trailers, other trailers, a stray `Content-Length`, and bytes after the end (T1, T2, T3)
+- whether the connection is closed or used again, and whether the probe always waits for the reply (T4)
+- the type trailer when it is empty or cannot be a header value
+- responses of more than 6,291,556 bytes
+
 ## How the check is tested
 
 `./run.sh --prove` runs the check against stand-ins written in Python. `standins/good.py` follows the whole contract and must pass everything without a warning. Each class in `standins/broken.py` plants one bug, and the checks named for it in `prove.py` must catch it. The run also fails if a check has no bug aimed at it.
 
 The events sections work the same way, with `standins/events_good.py`, `standins/events_broken.py` and `prove_events.py`. `events-fake` proves every check for every kind. `events-rie` runs each bug for one kind, because containers are slow. The two `standins/unmodeled-*.json` files prove that the unmodeled list exempts what it names and nothing else. `test_events.py` tests the path syntax and the comparison on their own.
+
+For streaming, `standins/stream_good.py` is the correct one, `standins/stream_broken.py` holds the broken ones, and `prove_stream.py` names the checks that must catch them. Two more stand-ins do nothing at all, and every check must fail for them.
 
 ## About the emulator
 
@@ -124,7 +239,10 @@ Seen with the emulator in the `provided:al2023` image:
 ## What it does not cover
 
 - The real Lambda service, its freezing and thawing, and its limits.
-- Response streaming, extensions, SnapStart and Managed Instances.
+- Extensions, SnapStart, and Managed Instances beyond the emulator's mode for them.
+- What a client of the real Lambda service sees of a streamed response.
+- Whether the pauses come from the package under test or from code in the probe.
+- Peak memory. `big-memory` only warns if a 20 MB response makes the probe grow by more than 10 MiB.
 - Event sources that are not in the table above.
 - What the probe does when the handler crashes.
 - The `_X_AMZN_TRACE_ID` variable, which is not visible from outside the probe.
@@ -135,6 +253,9 @@ Seen with the emulator in the `provided:al2023` image:
 - [Using the Lambda runtime API](https://docs.aws.amazon.com/lambda/latest/dg/runtimes-api.html)
 - [Building a custom runtime](https://docs.aws.amazon.com/lambda/latest/dg/runtimes-custom.html)
 - [Defined runtime environment variables](https://docs.aws.amazon.com/lambda/latest/dg/configuration-envvars.html#configuration-envvars-runtime)
+- [Response streaming in a custom runtime](https://docs.aws.amazon.com/lambda/latest/dg/runtimes-custom.html#runtimes-custom-response-streaming)
+- [API Gateway format for response streaming](https://docs.aws.amazon.com/apigateway/latest/developerguide/response-transfer-mode-lambda.html)
+- [AWS's Node.js runtime interface client](https://github.com/aws/aws-lambda-nodejs-runtime-interface-client), for the content type of an HTTP head
 - [Lambda quotas](https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html)
 - The pages behind the event samples are in `fixtures/*/source.json`
 - [Runtime Interface Emulator](https://github.com/aws/aws-lambda-runtime-interface-emulator)
