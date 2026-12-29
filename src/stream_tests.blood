@@ -1,0 +1,203 @@
+/// Streamed responses, against a runtime API played by the test over an in-memory network. That network
+/// never waits, so a request nobody has answered yet comes back as a fault, and what it sent can still
+/// be read.
+namespace lambda
+
+/// A client that has a kept connection with one invocation waiting on it, and the API's listener.
+priv fn invoked() -> (Client, std.os.Fd, std.os.Fd) needs { std.sys.DnsTable, std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    std.sys.DnsTable.set("api.test", ["127.0.0.1"])
+    let near = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    errdefer std.sys.Net.close_quiet(move near)
+    let first = std.sys.Net.accept(listener)?
+    errdefer std.sys.Net.close_quiet(move first)
+    std.sys.Net.send(first, invocation("r-1", "hi"))?
+    (Client { host: "api.test:$port", socket: .Some(move near) }, listener, first)
+}
+
+/// What the runtime sent on its second connection when `handler` answered an invocation.
+priv fn sent_by(handler: (mut Writer) -> Result<(), Error>) -> str needs { TestHost, std.sys.DnsTable } fails { std.sys.IoError, std.Malformed } {
+    let (client, listener, first) = invoked()?
+    defer std.sys.Net.close_quiet(move listener)
+    defer std.sys.Net.close_quiet(move first)
+    defer close_client(move client)
+    let _ = try stream_one(mut client) { _, _, out => handler(mut out) }
+    let second = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move second)
+    received(second)?
+}
+
+/// The body of a chunked request, and what follows its last chunk.
+priv fn unchunked(request: str) -> (str, str) {
+    let start = (request.find("\r\n\r\n") ?? 0) + 4
+    let body = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let bytes = std.bytes.of_str(request[start..])
+    while true {
+        let line_end = std.bytes.find(bytes, at, bytes.len(), "\r\n")
+        let size = chunk_size(bytes[at..line_end]) ?? 0
+        at = line_end + 2
+        if size == 0 { break }
+        body.push_bytes(bytes[at..at + size])
+        at += size + 2
+    }
+    (body.to_str() ?? "?", std.text.from_utf8_lossy(bytes[at..]))
+}
+
+test "a streamed response has the headers AWS asks for" {
+    provide { TestHost } {
+        let sent = sent_by { out =>
+            assert (try out.set_content_type("text/plain")) is .Ok(_)
+            try out.write("hello")
+        }?
+        assert sent.starts_with("POST /2018-06-01/runtime/invocation/r-1/response HTTP/1.1\r\n")
+        assert header_in(sent, "Lambda-Runtime-Function-Response-Mode") == "streaming" && header_in(sent, "Transfer-Encoding") == "chunked"
+        assert header_in(sent, "Content-Type") == "text/plain" && header_in(sent, "Content-Length") == ""
+        assert header_in(sent, "Trailer") == "Lambda-Runtime-Function-Error-Type, Lambda-Runtime-Function-Error-Body"
+        assert header_in(sent, "Lambda-Runtime-Invocation-Id") == "try-r-1"
+        assert sent.ends_with("\r\n\r\n5\r\nhello\r\n0\r\n\r\n")
+    }
+}
+
+test "each write is on its way before the next, and the reply ends the connection" {
+    provide { TestHost } {
+        let (client, listener, first) = invoked()?
+        defer std.sys.Net.close_quiet(move listener)
+        defer std.sys.Net.close_quiet(move first)
+        defer close_client(move client)
+        let far: Option<std.os.Fd> = .None
+        let served = try stream_one(mut client) { _, _, out =>
+            assert (try out.write("one")) is .Ok(_)
+            let .Ok(second) = try std.sys.Net.accept(listener) else { return .Err(Error { kind: "Test", message: "no connection" }) }
+            assert (received(second) ?? "").ends_with("\r\n\r\n3\r\none\r\n")
+            assert (try out.write("")) is .Ok(_) && (try std.sys.Net.readable(second)) is .Ok(none) && none == 0
+            assert (try out.write("three")) is .Ok(_)
+            assert (received(second) ?? "") == "5\r\nthree\r\n"
+            assert (try std.sys.Net.send(second, ACCEPTED)) is .Ok(_)
+            let empty = std.mem.replace(mut far, .Some(move second))
+            if move empty is .Some(unused) { std.sys.Net.close_quiet(move unused) }
+            .Ok(())
+        }
+        assert served is .Ok(_) && client.socket is .None
+        let .Some(second) = move far else { fail std.Malformed { at: 0 } }
+        defer std.sys.Net.close_quiet(move second)
+        assert received(second)? == "0\r\n\r\n"
+        assert std.sys.Net.recv(second, mut std.bytes.Bytes.new())? == 0
+    }
+}
+
+test "an HTTP head comes before the body, with eight null bytes between them" {
+    provide { TestHost } {
+        for body in ["hi", ""] {
+            let sent = sent_by { out =>
+                let head = HttpHead { status: 201, cookies: ["a=1"] }
+                head.headers.insert("x-a", "nul \0 here")
+                assert (try out.set_http_head(head)) is .Ok(_)
+                try out.write(body)
+            }?
+            assert header_in(sent, "Content-Type") == "application/vnd.awslambda.http-integration-response"
+            assert unchunked(sent).0 == "{\"statusCode\":201,\"headers\":{\"x-a\":\"nul \\u0000 here\"},\"cookies\":[\"a=1\"]}\0\0\0\0\0\0\0\0$body"
+        }
+    }
+}
+
+test "a response cut short does not stop the loop" {
+    provide { TestHost } {
+        let (client, listener, first) = invoked()?
+        defer std.sys.Net.close_quiet(move listener)
+        defer std.sys.Net.close_quiet(move first)
+        defer close_client(move client)
+        let told = false
+        let served = try stream_one(mut client) { _, _, out =>
+            assert (try out.write("one")) is .Ok(_)
+            let .Ok(second) = try std.sys.Net.accept(listener) else { return .Ok(()) }
+            std.sys.Net.close_quiet(move second)
+            told = (try out.write("two")) is .Err(error) && error.kind == "Runtime.StreamBroken"
+            try out.write("three")
+        }
+        assert told && served is .Ok(_)
+    }
+}
+
+test "a head carries repeated headers and leaves out what is empty" {
+    let head = HttpHead {}
+    assert std.json.encode(head) == "{\"statusCode\":200}"
+    head.multi_value_headers.insert("set-cookie", ["a=1", "b=2"])
+    assert std.json.encode(head) == "{\"statusCode\":200,\"multiValueHeaders\":{\"set-cookie\":[\"a=1\",\"b=2\"]}}"
+}
+
+test "a failure before the first write is an ordinary error" {
+    provide { TestHost } {
+        for with_head in [false, true] {
+            let sent = sent_by { out =>
+                if with_head { assert (try out.set_http_head(HttpHead {})) is .Ok(_) }
+                assert (try out.write("")) is .Ok(_)
+                .Err(Error { kind: "Nope", message: "no" })
+            }?
+            assert sent.starts_with("POST /2018-06-01/runtime/invocation/r-1/error HTTP/1.1\r\n")
+            assert sent.ends_with("\r\n\r\n{\"errorMessage\":\"no\",\"errorType\":\"Nope\",\"stackTrace\":[]}")
+        }
+    }
+}
+
+test "a failure after the first write follows the body as trailers" {
+    provide { TestHost } {
+        let sent = sent_by { out =>
+            assert (try out.write("part")) is .Ok(_)
+            .Err(Error { kind: "Late", message: "no" })
+        }?
+        let (body, after) = unchunked(sent)
+        assert body == "part"
+        assert header_in(after, "Lambda-Runtime-Function-Error-Type") == "Late"
+        let report = std.enc.base64_decode_vec(header_in(after, "Lambda-Runtime-Function-Error-Body"), .Standard)?
+        assert report.view_of().to_str()? == "{\"errorMessage\":\"no\",\"errorType\":\"Late\",\"stackTrace\":[]}"
+        assert after.ends_with("\r\n\r\n")
+    }
+}
+
+test "nothing about the response can change once it has begun" {
+    provide { TestHost } {
+        let _ = sent_by { out =>
+            assert (try out.write("x")) is .Ok(_)
+            assert (try out.set_content_type("a/b")) is .Err(error) && error.kind == "Runtime.ResponseBegun"
+            assert (try out.set_http_head(HttpHead {})) is .Err(late) && late.kind == "Runtime.ResponseBegun"
+            .Ok(())
+        }?
+    }
+}
+
+test "a head must fit in 16 KB, delimiter included" {
+    let writer = new_writer("h:1", "r", "")
+    let empty = "{\"statusCode\":200,\"headers\":{\"a\":\"\"}}".len() + 8
+    for (size, fits) in [(16_384u64, true), (16_385, false)] {
+        let head = HttpHead {}
+        head.headers.insert("a", "x".repeat(size - empty))
+        assert (try writer.set_http_head(head)) is .Ok(_) == fits
+    }
+    provide { std.sys.Net.Live } { close_writer(move writer) }
+}
+
+test "a long error message is cut so the trailers stay small" {
+    for unit in ["x", "\0", "é"] {
+        for count in [10u64, 400, 2_400, 3_000, 200_000] {
+            let message = unit.repeat(count)
+            let lines = error_trailers(Error { kind: "T", message: message.clone() })
+            assert lines.len() <= MAX_TRAILERS
+            let text = lines.to_str()?
+            let report = std.enc.base64_decode_vec(header_in(text, "Lambda-Runtime-Function-Error-Body"), .Standard)?
+            let kept = std.json.Cursor.new(report).field("errorMessage")?.as_str()?
+            if trailer_lines("T", message).len() <= MAX_TRAILERS {
+                assert kept == message
+            } else {
+                assert kept.ends_with("...") && message.starts_with(kept[..kept.len() - 3]) && lines.len() + 20 > MAX_TRAILERS
+            }
+        }
+    }
+}
+
+test "a payload decodes, or fails as an invalid event" {
+    assert decode<Sum>("{\"a\":1,\"b\":2}")?.b == 2
+    assert (try decode<Sum>("{}")) is .Err(error) && error.kind == "InvalidEvent"
+}

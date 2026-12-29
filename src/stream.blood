@@ -1,0 +1,185 @@
+/// Streamed responses: each write reaches Lambda when the handler makes it.
+namespace lambda
+
+/// Reads a payload as a `T`. A mismatch is the same `InvalidEvent` that [[run_json]] reports.
+pub fn decode<T: std.Json>(payload: [u8]) -> T fails { Error } {
+    std.json.decode_bytes<T>(payload) catch { bad => fail Error { kind: "InvalidEvent", message: bad.format() } }
+}
+
+/// Where a streaming handler writes its response.
+pub linear struct Writer {
+    priv host: str
+    priv path: str
+    priv invocation_id: str
+    priv content_type: str = "application/octet-stream"
+    /// The HTTP head, held back so that a failure before the first write is still an ordinary error.
+    priv prelude: std.bytes.Bytes
+    /// The connection the response is going out on, once it has begun.
+    priv socket: Option<std.os.Fd>
+    priv fault: Option<Fault>
+}
+
+/// The status and headers of a streamed HTTP response, for function URLs and API Gateway.
+@std.Json(rename_all: "camelCase")
+@derive(std.Json)
+pub struct HttpHead {
+    @std.Json(rename: "statusCode") pub status: u16 = 200
+    @std.Json(omit_empty) pub headers: Map<str, str> = Map.new()
+    /// For a header sent more than once. AWS documents this one for API Gateway only.
+    @std.Json(omit_empty) pub multi_value_headers: Map<str, Vec<str>> = Map.new()
+    @std.Json(omit_empty) pub cookies: Vec<str> = []
+}
+
+/// The type that tells Lambda and API Gateway to read an [[HttpHead]] off the front of the response.
+priv const HTTP_HEAD_TYPE: str = "application/vnd.awslambda.http-integration-response"
+/// API Gateway wants the head and its eight null bytes within the first 16 KB.
+priv const MAX_PRELUDE: u64 = 16_384
+
+/// AWS gives no limit, but its emulator drops the connection when the trailers pass about 4 KB.
+priv const MAX_TRAILERS: u64 = 3_500
+
+/// Names the response's `Content-Type`. Call it before the first write. For an HTTP response, put
+/// `content-type` in the [[HttpHead]] instead.
+pub fn Writer.set_content_type(mut w: Writer, value: str) fails { Error } {
+    if has_begun(w) { fail too_late("the content type") }
+    w.content_type = value.clone()
+}
+
+/// Makes this an HTTP response with a status and headers. Call it before the first write. The head goes
+/// out with that write, or when the handler returns.
+pub fn Writer.set_http_head(mut w: Writer, head: HttpHead) fails { Error } {
+    if has_begun(w) { fail too_late("the HTTP head") }
+    let prelude = std.bytes.Bytes.new()
+    prelude.push_str(std.json.encode(head))
+    prelude.push_bytes([0u8; 8])
+    if prelude.len() > MAX_PRELUDE { fail Error { kind: "HttpHeadTooLarge", message: "the status and headers take ${prelude.len()} bytes, over the limit of $MAX_PRELUDE" } }
+    w.content_type = HTTP_HEAD_TYPE
+    w.prelude = prelude
+}
+
+/// Sends `bytes` now. An empty write sends nothing.
+pub fn Writer.write(mut w: Writer, bytes: [u8]) needs { std.sys.Dns, std.sys.Net } fails { Error } {
+    if bytes.is_empty() { return }
+    let frame = std.bytes.Bytes.with_capacity(bytes.len() + 16)
+    if !has_begun(w) { w.begin(mut frame) }
+    push_chunk(mut frame, bytes)
+    if w.socket is .Some(fd) {
+        if (try std.sys.Net.send(fd, frame)) is .Err(e) { w.fault = .Some(Fault { why: "connection failed: ${e.kind}" }) }
+    }
+    if w.fault is .Some(fault) { fail Error { kind: "Runtime.StreamBroken", message: fault.why.clone() } }
+}
+
+/// The response has started going out, or tried to.
+priv fn has_begun(w: Writer) -> bool { w.socket.is_some() || w.fault.is_some() }
+
+/// Connects, and puts the request's head and the HTTP head at the front of `frame`. The connection is
+/// always a new one: a kept one may have closed while it was idle, and a stream can't be sent twice.
+priv fn Writer.begin(mut w: Writer, mut frame: std.bytes.Bytes) needs { std.sys.Dns, std.sys.Net } {
+    match try dial(w.host) {
+        .Ok(fd) => {
+            let unused = std.mem.replace(mut w.socket, .Some(move fd))
+            if move unused is .Some(old) { std.sys.Net.close_quiet(move old) }
+        }
+        .Err(fault) => w.fault = .Some(fault),
+    }
+    push_stream_head(mut frame, w)
+    if !w.prelude.is_empty() { push_chunk(mut frame, w.prelude) }
+}
+
+priv fn too_late(what: str) -> Error {
+    Error { kind: "Runtime.ResponseBegun", message: "$what must be set before the first write" }
+}
+
+priv fn push_stream_head(mut out: std.bytes.Bytes, w: Writer) {
+    out.push_str("POST /2018-06-01/runtime/${w.path} HTTP/1.1\r\n")
+    push_header(mut out, "Host", w.host)
+    push_header(mut out, "Content-Type", w.content_type)
+    push_header(mut out, "Lambda-Runtime-Function-Response-Mode", "streaming")
+    push_header(mut out, "Transfer-Encoding", "chunked")
+    push_header(mut out, "Trailer", "Lambda-Runtime-Function-Error-Type, Lambda-Runtime-Function-Error-Body")
+    for header in invocation_header(w.invocation_id) { push_header(mut out, header.0, header.1) }
+    out.push_str("\r\n")
+}
+
+/// One header line. A handler picks some of the values, so none may end its line early.
+priv fn push_header(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str("$name: ")
+    for c in std.bytes.of_str(value) { out.push_byte(if c < ' ' || c == 127 { '?' } else { c }) }
+    out.push_str("\r\n")
+}
+
+/// An empty chunk would end the body, so `data` must not be empty.
+priv fn push_chunk(mut out: std.bytes.Bytes, data: [u8]) {
+    out.push_hex(data.len(), 1, .Lower)
+    out.push_str("\r\n")
+    out.push_bytes(data)
+    out.push_str("\r\n")
+}
+
+/// The end of the body, with the trailers that report `error` if there is one.
+priv fn push_last_chunk(mut out: std.bytes.Bytes, error: Option<Error>) {
+    out.push_str("0\r\n")
+    if error is .Some(e) { out.push_bytes(error_trailers(e)) }
+    out.push_str("\r\n")
+}
+
+/// The two trailer lines. A message that would take them past [[MAX_TRAILERS]] is cut to what fits.
+priv fn error_trailers(error: Error) -> std.bytes.Bytes {
+    if error.message.len() < MAX_TRAILERS {
+        let whole = trailer_lines(error.kind, error.message)
+        if whole.len() <= MAX_TRAILERS { return whole }
+    }
+    // Escaping makes some characters six times longer, so search for the longest start that fits.
+    let fits: u64 = 0
+    let most = std.num.min(error.message.len(), MAX_TRAILERS)
+    while fits < most {
+        let middle = (fits + most + 1) / 2
+        if trailer_lines(error.kind, shorten(error.message, middle)).len() <= MAX_TRAILERS { fits = middle } else { most = middle - 1 }
+    }
+    trailer_lines(error.kind, shorten(error.message, fits))
+}
+
+priv fn shorten(message: str, len: u64) -> str {
+    "${message[..message.floor_char_boundary(len)]}..."
+}
+
+priv fn trailer_lines(kind: str, message: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_header(mut out, "Lambda-Runtime-Function-Error-Type", kind)
+    let body = error_body(Error { kind: kind.clone(), message: message.clone() })
+    push_header(mut out, "Lambda-Runtime-Function-Error-Body", std.enc.base64_str(body, .Standard))
+    out
+}
+
+priv fn close_writer(move w: Writer) needs { std.sys.Net } {
+    let Writer { socket, .. } = move w
+    if move socket is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn new_writer(host: str, request_id: str, invocation_id: str) -> Writer {
+    Writer {
+        host: host.clone(),
+        path: "invocation/$request_id/response",
+        invocation_id: invocation_id.clone(),
+        prelude: std.bytes.Bytes.new(),
+        socket: .None,
+        fault: .None,
+    }
+}
+
+/// Ends the response and reads Lambda's reply. The connection closes with it, as streaming requires.
+priv fn finish_stream(move w: Writer, error: Option<Error>) -> Reply needs { std.sys.Dns, std.sys.Net } fails { Fault } {
+    let last = std.bytes.Bytes.new()
+    if !has_begun(w) { w.begin(mut last) }
+    push_last_chunk(mut last, error)
+    let Writer { socket, fault, .. } = move w
+    let result: Result<Reply, Fault> = match move socket {
+        .Some(fd) => {
+            let reply = if fault is .Some(f) { Result.Err(f.clone()) } else { try round_trip(fd, last, []) }
+            std.sys.Net.close_quiet(move fd)
+            reply
+        }
+        .None => .Err(fault ?? Fault { why: "no connection" }),
+    }
+    result?
+}
