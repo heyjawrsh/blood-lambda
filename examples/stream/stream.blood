@@ -1,0 +1,104 @@
+/// A handler that exercises streamed responses from outside: each payload names an `op` and says what to
+/// write, how it is split and when to pause or fail. Set `PROBE_INIT_FAIL=1` to see a startup failure.
+namespace stream
+
+/// The largest single write `big` makes.
+priv const MAX_CHUNK: u64 = 1_048_576
+/// The longest a Lambda function may run.
+priv const MAX_SLEEP_MS: u64 = 900_000
+
+@derive(std.Json)
+priv struct Op { op: str }
+
+@derive(std.Json)
+priv struct Parts {
+    parts: Vec<str>
+    b64: Option<bool>
+    gap_ms: Option<u64>
+    content_type: Option<str>
+    http: Option<Http>
+    @std.Json(rename: "fail") failure: Option<Failure>
+}
+
+@derive(std.Json)
+priv struct Http { status: u16, headers: Option<Map<str, str>>, cookies: Option<Vec<str>> }
+
+@derive(std.Json)
+priv struct Failure { @std.Json(rename: "type") kind: str, message: str }
+
+@derive(Copy, std.Json)
+priv struct Big { bytes: u64, chunk: u64, gap_ms: Option<u64>, gap_at: Option<u64> }
+
+pub fn main() -> u8 {
+    provide { lambda.Host } {
+        if (std.sys.Env.var("PROBE_INIT_FAIL") ?? "") == "1" {
+            return lambda.fail_init(lambda.Error { kind: "InitFailed", message: "PROBE_INIT_FAIL is set" })
+        }
+        let count: u64 = 0
+        lambda.run_streaming { payload, _, out =>
+            count += 1
+            try answer(payload, count, mut out)
+        }
+    }
+}
+
+priv fn answer(payload: [u8], count: u64, mut out: lambda.Writer) needs { lambda.Host } fails { lambda.Error } {
+    let op = lambda.decode<Op>(payload)?.op
+    match op {
+        "stream" => write_parts(lambda.decode<Parts>(payload)?, mut out)?,
+        "big" => write_big(lambda.decode<Big>(payload)?, mut out)?,
+        "count" => {
+            out.set_content_type("application/json")?
+            out.write("{\"count\":$count}")?
+        }
+        _ => fail lambda.Error { kind: "UnknownOp", message: "unknown op: $op" },
+    }
+}
+
+priv fn write_parts(event: Parts, mut out: lambda.Writer) needs { lambda.Host } fails { lambda.Error } {
+    let gap = event.gap_ms ?? 0
+    if gap > MAX_SLEEP_MS { fail invalid("gap_ms is too long") }
+    if event.content_type is .Some(value) { out.set_content_type(value)? }
+    if event.http is .Some(http) {
+        out.set_http_head(lambda.HttpHead {
+            status: http.status,
+            headers: if http.headers is .Some(headers) { headers.clone() } else { Map.new() },
+            cookies: if http.cookies is .Some(cookies) { cookies.clone() } else { [] },
+        })?
+    }
+    for i in 0..event.parts.len() {
+        if i > 0 && gap > 0 { std.sys.Clock.sleep(std.time.millis(gap.to_i64())) }
+        if event.b64 ?? false {
+            let bytes = std.enc.base64_decode_vec(event.parts[i], .Standard) catch { std.Malformed { .. } => fail invalid("a part is not base64") }
+            out.write(bytes)?
+        } else {
+            out.write(event.parts[i])?
+        }
+    }
+    if event.failure is .Some(failure) { fail lambda.Error { kind: failure.kind.clone(), message: failure.message.clone() } }
+}
+
+/// Writes the alphabet over and over, holding only one write's worth of it.
+priv fn write_big(event: Big, mut out: lambda.Writer) needs { lambda.Host } fails { lambda.Error } {
+    if event.chunk == 0 || event.chunk > MAX_CHUNK { fail invalid("chunk is not from 1 to $MAX_CHUNK") }
+    if event.gap_ms.is_some() != event.gap_at.is_some() { fail invalid("gap_ms and gap_at go together") }
+    let gap = event.gap_ms ?? 0
+    if gap > MAX_SLEEP_MS { fail invalid("gap_ms is too long") }
+    let paused = event.gap_at is .None
+    let letters: Vec<u8> = [97 + (i % 26).to_u8() for i in 0..event.chunk + 26]
+    let sent: u64 = 0
+    while sent < event.bytes {
+        let from = sent % 26
+        let size = std.num.min(event.chunk, event.bytes - sent)
+        out.write(letters.view_of()[from..from + size])?
+        sent += size
+        if !paused && sent >= (event.gap_at ?? 0) {
+            paused = true
+            std.sys.Clock.sleep(std.time.millis(gap.to_i64()))
+        }
+    }
+}
+
+priv fn invalid(message: str) -> lambda.Error {
+    lambda.Error { kind: "InvalidEvent", message: message.clone() }
+}

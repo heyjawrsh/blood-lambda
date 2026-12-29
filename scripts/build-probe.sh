@@ -1,8 +1,9 @@
 #!/bin/sh
-# Builds examples/probe and examples/events twice: for macOS with the Blood on this machine, and for
-# Linux in a container. Run it from the repository root. It writes
-#   dist/macos-arm64/probe      dist/linux-arm64/bootstrap
+# Builds examples/probe, examples/events and examples/stream twice: for macOS with the Blood on this
+# machine, and for Linux in a container. Run it from the repository root. It writes
+#   dist/macos-arm64/probe          dist/linux-arm64/bootstrap
 #   dist/macos-arm64/events-probe   dist/linux-arm64/events-bootstrap
+#   dist/macos-arm64/stream-probe   dist/linux-arm64/stream-bootstrap
 set -eu
 
 die() { echo "build-probe: $1" >&2; exit 1; }
@@ -36,10 +37,15 @@ cp -R workspace.blood package.blood src examples .cache/src/
     cd ".cache/src" >/dev/null
     "$blood" build probe.main -o "$root/dist/macos-arm64/probe"
     "$blood" build events.main -o "$root/dist/macos-arm64/events-probe"
+    "$blood" build stream.main -o "$root/dist/macos-arm64/stream-probe"
 )
 
 image=blood-lambda-builder-al2023:0.0.26
 docker build -q --platform linux/arm64 -t "$image" - < scripts/linux.Dockerfile >/dev/null || die "the builder image failed to build"
 docker run --rm --platform linux/arm64 --network none --name "blood-lambda-builder-$$" \
     -v "$root/.cache/src:/src:ro" -v "$root/dist/linux-arm64:/out" \
-    "$image" sh -ec "blood build probe.main -o /out/bootstrap; blood build events.main -o /out/events-bootstrap"
+    "$image" sh -ec "
+        blood build probe.main -o /out/bootstrap
+        blood build events.main -o /out/events-bootstrap
+        blood build stream.main -o /out/stream-bootstrap
+    "

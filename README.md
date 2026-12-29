@@ -8,6 +8,7 @@ Pre-alpha, like Blood itself. It is built against Blood 0.0.26 and will break wh
 
 - **Proven:** the probe in `examples/probe` runs as a Linux arm64 `bootstrap` in `public.ecr.aws/lambda/provided:al2023`, under the emulator in that image. Success, handler errors, bad payloads, 5 MB responses and startup failure all behave as AWS documents.
 - **Proven:** the typed events in `examples/events` decode the sample event from AWS's documentation for each source, in that same image and emulator, and keep every value in it.
+- **Proven:** the stream probe in `examples/stream` sends each write as it is made, on macOS against a stand-in for the runtime API. The Linux build passes through the emulator with the right body, HTTP head and late error. A 20 MB response written 64 KB at a time used under 3 MB of memory on macOS.
 - **Not proven:** it has never run on real AWS, so no event here came from a live queue, bucket or API. It has not been built for x86-64, load tested, or used with SnapStart, extensions or Managed Instances.
 - Blood's docs call its TLS and cryptography unaudited. This package uses neither. The runtime API is plain HTTP on a local address.
 
@@ -44,6 +45,8 @@ blood pkg add https://github.com/heyjawrsh/blood-lambda --name lambda --rev COMM
 |---|---|
 | `lambda.run { payload, context => .. }` | Serves invocations. `payload` is the bytes Lambda sent. Answer with `Result<std.bytes.Bytes, lambda.Error>`. |
 | `lambda.run_json<In, Out> { event, context => .. }` | The same with JSON decoded and encoded. A payload that does not decode is reported as `InvalidEvent`. |
+| `lambda.run_streaming { payload, context, out => .. }` | Serves invocations whose response is written in pieces. See [Stream a response](#stream-a-response). |
+| `lambda.decode<T>(payload)` | Reads a payload as a type, for handlers that get bytes. |
 | `lambda.fail_init(error)` | Reports that startup failed. Return its value from `main` instead of calling `run`. |
 | `lambda.Context` | `request_id`, `function_arn`, `deadline_ms`, `trace_id` and `remaining_ms()`. |
 | `lambda.Function.from_env()` | `name`, `memory_mb`, `version`, `log_group` and `log_stream`. |
@@ -53,6 +56,51 @@ blood pkg add https://github.com/heyjawrsh/blood-lambda --name lambda --rev COMM
 `try f()` turns a function that fails with `lambda.Error` into the `Result` a handler returns. Handlers can use local variables from `main`, so open clients and read settings there once.
 
 `run` returns only when the runtime API itself fails. It logs why to stderr and returns 1, and Lambda starts a new process.
+
+## Stream a response
+
+`run_streaming` gives the handler a `lambda.Writer`. Each `out.write(bytes)` goes to Lambda when you make it, so the client can start reading before the handler is done, and the whole response is never held in memory.
+
+```blood
+priv fn count_up(payload: [u8], mut out: lambda.Writer) needs { lambda.Host } fails { lambda.Error } {
+    let request = lambda.decode<lambda.http.Request>(payload)?
+    let head = lambda.HttpHead {}
+    head.headers.insert("content-type", "text/plain")
+    out.set_http_head(head)?
+    for n in 1..=5 {
+        out.write("$n from ${request.raw_path}\n")?
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+}
+
+pub fn main() -> u8 {
+    provide { lambda.Host } {
+        lambda.run_streaming { payload, _, out => try count_up(payload, mut out) }
+    }
+}
+```
+
+- `out.set_http_head(head)` sets the status, headers and cookies of an HTTP response. API Gateway requires one. The head goes out with the first write, and may take up to 16 KB. `multi_value_headers` is for API Gateway.
+- `out.set_content_type(value)` is for a response that is not HTTP. The default is `application/octet-stream`.
+- Both must come before the first write.
+
+If the handler fails before its first write, the caller gets an ordinary error, even if a head was set. If it fails later, part of the response has already gone, so the error follows it in the two trailers AWS documents. The client may see only a response that stops early. A long message is cut to keep the trailers within 3,500 bytes.
+
+If Lambda drops the connection partway, `write` fails with `Runtime.StreamBroken`, the runtime logs it, and the next invocation is served as usual. A write has no time limit of its own: if Lambda stops reading without dropping the connection, the write waits.
+
+The function must be invoked for streaming: a function URL in `RESPONSE_STREAM` mode, API Gateway with its transfer mode set to stream, or `InvokeWithResponseStream`.
+
+What is shown:
+
+- On macOS, against the check's stand-in for the runtime API: each write arrives when it is made, the chunks and trailers are well formed, the connection closes after each response, and a 20 MB response arrives whole.
+- On Linux, through AWS's emulator: the body and the bytes of the HTTP head. With `AWS_LAMBDA_MAX_CONCURRENCY=1`, its Managed Instances mode, also the content type and the error from a late failure.
+
+What is not:
+
+- None of this has run on real AWS, and no real client has read the head or the trailers.
+- The emulator collects a response before passing it on, so it can't show when each write arrives. The check does not cover write timing on Linux.
+- Nothing was checked against AWS's 200 MB limit, or its bandwidth cap after the first 6 MB.
+- The error type is never shortened, so a very long one can take the trailers past 3,500 bytes.
 
 ## Typed events
 
@@ -217,13 +265,14 @@ blood check && blood lint && blood test
 scripts/build-probe.sh
 ```
 
-`build-probe.sh` needs macOS on arm64, Blood 0.0.26 and Docker. It writes `probe` and `events-probe` to `dist/macos-arm64`, and `bootstrap` and `events-bootstrap` to `dist/linux-arm64`.
+`build-probe.sh` needs macOS on arm64, Blood 0.0.26 and Docker. It writes `probe`, `events-probe` and `stream-probe` to `dist/macos-arm64`, and `bootstrap`, `events-bootstrap` and `stream-bootstrap` to `dist/linux-arm64`.
 
-`check/` holds the acceptance check for those two binaries. It drives the probe through a stand-in runtime API and through the emulator. See [check/README.md](check/README.md).
+`check/` holds the acceptance check for all of those binaries. It drives the macOS ones through a stand-in runtime API and the Linux ones through the emulator. See [check/README.md](check/README.md).
 
 ```sh
 check/run.sh --probe dist/macos-arm64/probe --bootstrap dist/linux-arm64/bootstrap \
     --events-probe dist/macos-arm64/events-probe --events-bootstrap dist/linux-arm64/events-bootstrap \
+    --stream-probe dist/macos-arm64/stream-probe --stream-bootstrap dist/linux-arm64/stream-bootstrap \
     --unmodeled examples/events/unmodeled.json
 ```
 

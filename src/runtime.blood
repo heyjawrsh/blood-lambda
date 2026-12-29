@@ -91,3 +91,55 @@ priv fn invocation_header(invocation_id: str) -> Vec<(str, str)> {
     if invocation_id.is_empty() { return [] }
     [("Lambda-Runtime-Invocation-Id", invocation_id.clone())]
 }
+
+/// Like [[run]], for a handler that writes its response in pieces through a [[Writer]].
+///
+/// An `.Err` before the first write is reported as the invocation's error. After it, part of the
+/// response is already on its way, so the error follows it as trailers.
+pub fn run_streaming(handler: ([u8], Context, mut Writer) -> Result<(), Error>) -> u8 needs { Host } {
+    let client = new_client()
+    let fault = serve_streams(mut client, handler)
+    close_client(move client)
+    std.sys.Stdio.eprintln("lambda: ${fault.why}")
+    1
+}
+
+/// Serves until something fails that the loop can't go on after.
+priv fn serve_streams(mut client: Client, handler: ([u8], Context, mut Writer) -> Result<(), Error>) -> Fault needs { Host } {
+    while true {
+        if (try stream_one(mut client, handler)) is .Err(fault) { return fault }
+    }
+    Fault { why: "stopped" }
+}
+
+priv fn stream_one(mut client: Client, handler: ([u8], Context, mut Writer) -> Result<(), Error>) needs { Host } fails { Fault } {
+    let next = get_next(mut client)?
+    let Invocation { context, invocation_id } = Invocation.from_reply(next)?
+    export_trace_id(context.trace_id)
+    let id = context.request_id.clone()
+    // The response goes out on a connection of its own, and so does the request after it.
+    let idle = std.mem.replace(mut client.socket, .None)
+    if move idle is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+    let writer = new_writer(client.host, id, invocation_id)
+    let outcome = handler(next.body, context, mut writer)
+    let begun = has_begun(writer)
+    let answered: Result<Reply, Fault> = match outcome {
+        .Err(error) if !begun => {
+            close_writer(move writer)
+            .Ok(post_error(mut client, "invocation/$id/error", invocation_id, error)?)
+        }
+        .Err(error) => try finish_stream(move writer, .Some(error)),
+        .Ok(_) => try finish_stream(move writer, .None),
+    }
+    // Lambda may cut one response short, at its size limit for example. If the runtime API itself has
+    // gone, asking for the next invocation says so.
+    let reply = match answered {
+        .Ok(reply) => reply,
+        .Err(fault) => {
+            std.sys.Stdio.eprintln("lambda: the response for $id was cut short: ${fault.why}")
+            return
+        }
+    }
+    if reply.status >= 500 { fail Fault { why: "the runtime API answered ${reply.status} for $id" } }
+    if reply.status >= 300 { std.sys.Stdio.eprintln("lambda: the result for $id was refused with ${reply.status}") }
+}

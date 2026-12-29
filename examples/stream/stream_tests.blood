@@ -1,0 +1,9 @@
+namespace stream
+
+test "a payload says how to write" {
+    let event = lambda.decode<Parts>(r#"{"op":"stream","parts":["a"],"http":{"status":404},"fail":{"type":"T","message":"m"}}"#)?
+    assert event.parts == ["a"] && event.gap_ms is .None && event.b64 is .None
+    assert event.http is .Some(http) && http.status == 404 && http.cookies is .None
+    assert event.failure is .Some(failure) && failure.kind == "T"
+    assert (try lambda.decode<Parts>(r#"{"op":"stream","parts":["a"],"gap_ms":-1}"#)) is .Err(_)
+}
