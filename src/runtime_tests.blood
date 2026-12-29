@@ -1,0 +1,120 @@
+/// The loop, against a runtime API played by the test over an in-memory network. The test queues the
+/// reply to `next` first, and the handler queues the reply to its own result.
+namespace lambda
+
+priv bundle TestHost = {
+    std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv,
+    std.sys.Dns.Memory, std.sys.Env.Empty, std.sys.Stdio.Null, Environ
+}
+
+priv const ACCEPTED: str = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n"
+
+@derive(Copy, std.Json)
+priv struct Sum { a: u64, b: u64 }
+
+/// A client connected to a fake runtime API, and the API's end of the connection.
+priv fn connected() -> (Client, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let near = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    errdefer std.sys.Net.close_quiet(move near)
+    let far = std.sys.Net.accept(listener)?
+    (Client { host: "api.test:1", socket: .Some(move near) }, far)
+}
+
+priv fn invocation(id: str, payload: str) -> str {
+    "HTTP/1.1 200 OK\r\nLambda-Runtime-Aws-Request-Id: $id\r\nLambda-Runtime-Deadline-Ms: 9000\r\nLambda-Runtime-Invoked-Function-Arn: arn:test\r\nLambda-Runtime-Trace-Id: Root=$id\r\nLambda-Runtime-Invocation-Id: try-$id\r\nContent-Length: ${payload.len()}\r\n\r\n$payload"
+}
+
+priv fn received(far: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.readable(far)? > 0 {
+        let _ = std.sys.Net.recv(far, mut got)?
+    }
+    got.to_str()?
+}
+
+test "each result goes to its own invocation, and a failure does not stop the loop" {
+    provide { TestHost } {
+        let (client, far) = connected()?
+        defer std.sys.Net.close_quiet(move far)
+        defer close_client(move client)
+        for fails_now in [true, false] {
+            let id = if fails_now { "r-1" } else { "r-2" }
+            std.sys.Net.send(far, invocation(id, "hi"))?
+            let served = try serve_one(mut client) { payload, context =>
+                assert payload == b"hi" && context.request_id == id && context.trace_id == "Root=$id"
+                assert context.deadline_ms == 9000 && context.function_arn == "arn:test"
+                assert (try std.sys.Net.send(far, ACCEPTED)) is .Ok(_)
+                if fails_now { .Err(Error { kind: "Nope", message: "no" }) } else { .Ok(std.bytes.Bytes.from_vec(b"done")) }
+            }
+            assert served is .Ok(_)
+            let sent = received(far)?
+            assert sent.starts_with("GET /2018-06-01/runtime/invocation/next HTTP/1.1\r\n")
+            assert sent.contains("\r\nLambda-Runtime-Invocation-Id: try-$id\r\n")
+            if fails_now {
+                assert sent.contains("POST /2018-06-01/runtime/invocation/r-1/error HTTP/1.1\r\n")
+                assert sent.contains("\r\nLambda-Runtime-Function-Error-Type: Nope\r\n")
+                assert sent.ends_with("\r\n\r\n{\"errorMessage\":\"no\",\"errorType\":\"Nope\",\"stackTrace\":[]}")
+            } else {
+                assert sent.contains("POST /2018-06-01/runtime/invocation/r-2/response HTTP/1.1\r\n")
+                assert sent.ends_with("\r\n\r\ndone")
+            }
+        }
+    }
+}
+
+test "a server error ends the loop and a refused result does not" {
+    provide { TestHost } {
+        for status in [413u64, 500] {
+            let (client, far) = connected()?
+            defer std.sys.Net.close_quiet(move far)
+            defer close_client(move client)
+            std.sys.Net.send(far, invocation("r-1", "{}"))?
+            let served = try serve_one(mut client) { _, _ =>
+                assert (try std.sys.Net.send(far, "HTTP/1.1 $status X\r\nContent-Length: 0\r\n\r\n")) is .Ok(_)
+                .Ok(std.bytes.Bytes.new())
+            }
+            assert served.is_ok() == (status == 413)
+        }
+    }
+}
+
+test "a refused or nameless invocation ends the loop" {
+    provide { TestHost } {
+        for reply in ["HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}", "HTTP/1.1 403 Forbidden\r\nLambda-Runtime-Aws-Request-Id: r-1\r\nContent-Length: 0\r\n\r\n"] {
+            let (client, far) = connected()?
+            defer std.sys.Net.close_quiet(move far)
+            defer close_client(move client)
+            std.sys.Net.send(far, reply)?
+            let called = false
+            let served = try serve_one(mut client) { _, _ =>
+                called = true
+                .Ok(std.bytes.Bytes.new())
+            }
+            assert served.is_err() && !called
+        }
+    }
+}
+
+test "typed handlers get the decoded event" {
+    let answer = answer_json<Sum, u64>("{\"a\":2,\"b\":3}", Context {}, { sum, _ => .Ok(sum.a + sum.b) })
+    assert answer is .Ok(body) && body.to_str()? == "5"
+}
+
+test "a payload that does not decode never reaches a typed handler" {
+    for payload in ["", "nope", "{}", "{\"a\":\"2\",\"b\":3}", "{\"a\":2,\"b\":3} x"] {
+        let called = false
+        let answer = answer_json<Sum, u64>(payload, Context {}) { _, _ =>
+            called = true
+            .Ok(0)
+        }
+        assert answer is .Err(error) && error.kind == "InvalidEvent" && !error.message.is_empty()
+        assert !called
+    }
+}
+
+test "only a missing invocation id leaves its header out" {
+    assert invocation_header("").is_empty()
+    assert invocation_header("try-1") == [("Lambda-Runtime-Invocation-Id", "try-1")]
+}

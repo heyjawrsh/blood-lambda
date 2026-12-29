@@ -1,0 +1,33 @@
+namespace lambda
+
+test "remaining time counts down to 0" {
+    let context = Context { deadline_ms: 5_000 }
+    assert context.remaining_ms_at(std.time.Timestamp { ns: 1_999_999_999 }) == 3_001
+    assert context.remaining_ms_at(std.time.Timestamp { ns: 5_000_000_000 }) == 0
+    assert context.remaining_ms_at(std.time.Timestamp { ns: 9_000_000_000 }) == 0
+    assert context.remaining_ms_at(std.time.Timestamp { ns: -1 }) == 5_000
+}
+
+test "an error body has Lambda's three fields" {
+    let body = error_body(Error { kind: "Bad.Input", message: "say \"é\"\n" }).to_str()?
+    assert body == "{\"errorMessage\":\"say \\\"é\\\"\\n\",\"errorType\":\"Bad.Input\",\"stackTrace\":[]}"
+}
+
+test "function settings come from the environment" {
+    let vars = std.sys.EnvMap.from([
+        ("AWS_LAMBDA_FUNCTION_NAME", "orders"), ("AWS_LAMBDA_FUNCTION_MEMORY_SIZE", "512"), ("AWS_LAMBDA_FUNCTION_VERSION", "7"),
+        ("AWS_LAMBDA_LOG_GROUP_NAME", "/aws/lambda/orders"), ("AWS_LAMBDA_LOG_STREAM_NAME", "stream"),
+    ])?
+    provide { std.sys.Env.Fixed(move vars) } {
+        let function = Function.from_env()
+        assert function.name == "orders" && function.memory_mb == 512 && function.version == "7"
+        assert function.log_group == "/aws/lambda/orders" && function.log_stream == "stream"
+    }
+}
+
+test "missing function settings are empty" {
+    provide { std.sys.Env.Empty } {
+        let function = Function.from_env()
+        assert function.name == "" && function.memory_mb == 0
+    }
+}

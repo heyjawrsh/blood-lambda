@@ -1,0 +1,236 @@
+/// The little HTTP/1.1 the runtime API needs: one request at a time over one kept-alive connection.
+namespace lambda
+
+/// Why a call to the runtime API failed. It ends the process, so it is only ever logged.
+priv struct Fault {
+    why: str
+    /// The connection ended before any of the reply arrived.
+    unanswered: bool = false
+}
+
+/// The start of a request: everything before its body.
+priv fn request_head(host: str, method: str, path: str, headers: [(str, str)], body_len: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("$method /2018-06-01/runtime/$path HTTP/1.1\r\nHost: $host\r\n")
+    for header in headers {
+        out.push_str("${header.0}: ")
+        // A handler picks its error type, so it must not be able to end the line early.
+        for c in std.bytes.of_str(header.1) {
+            out.push_byte(if c < ' ' || c == 127 { '?' } else { c })
+        }
+        out.push_str("\r\n")
+    }
+    if method == "POST" { out.push_str("Content-Type: application/json\r\nContent-Length: $body_len\r\n") }
+    out.push_str("\r\n")
+    out
+}
+
+priv struct Reply {
+    status: u64
+    /// The status line and headers.
+    head: str
+    body: std.bytes.Bytes
+    /// The connection can carry another request.
+    reusable: bool
+}
+
+/// The value of header `name`, or `""` when it is absent.
+priv fn header_in(head: str, name: str) -> str {
+    for line in head.split("\r\n") {
+        let bytes = std.bytes.of_str(line)
+        let colon = std.bytes.find_byte(bytes, 0, bytes.len(), ':')
+        if colon < bytes.len() && std.bytes.eq_ignore_ascii_case(bytes, 0, colon, name) {
+            return line[colon + 1..].trim()
+        }
+    }
+    ""
+}
+
+/// The reply in `bytes`, or `.None` while part of it is still to come. `ended` says the peer has
+/// closed, so nothing more will.
+priv fn parse_reply(bytes: [u8], ended: bool) -> Option<Reply> fails { Fault } {
+    let head_len = std.bytes.find(bytes, 0, bytes.len(), "\r\n\r\n")
+    if head_len == bytes.len() {
+        if ended { fail Fault { why: "connection closed before a reply", unanswered: bytes.is_empty() } }
+        return .None
+    }
+    let head = std.text.from_utf8_lossy(bytes[..head_len])
+    let status_text = head.split("\r\n")[0].split(" ")
+    if !head.starts_with("HTTP/1.") || status_text.len() < 2 { fail Fault { why: "reply is not HTTP/1.1" } }
+    let status = std.num.parse_u64(status_text[1]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => fail Fault { why: "reply has no status code" }
+    }
+    let rest = bytes[head_len + 4..]
+    let used: u64 = 0
+    let body = std.bytes.Bytes.new()
+    let length = header_in(head, "Content-Length")
+    let framed = true
+    if header_in(head, "Transfer-Encoding").lower().contains("chunked") {
+        let .Some(end) = read_chunks(rest, mut body)? else {
+            if ended { fail Fault { why: "connection closed inside a reply" } }
+            return .None
+        }
+        used = end
+    } else if status == 204 {
+        used = 0
+    } else if !length.is_empty() {
+        used = std.num.parse_u64(length) catch {
+            std.Malformed { .. } | std.Overflow { .. } => fail Fault { why: "reply has a bad Content-Length" }
+        }
+        if rest.len() < used {
+            if ended { fail Fault { why: "connection closed inside a reply" } }
+            return .None
+        }
+        body.push_bytes(rest[..used])
+    } else {
+        if !ended { return .None }
+        framed = false
+        used = rest.len()
+        body.push_bytes(rest)
+    }
+    let reusable = framed && !ended && used == rest.len() && head.starts_with("HTTP/1.1")
+        && header_in(head, "Connection").lower() != "close"
+    .Some(Reply { status, head, body, reusable })
+}
+
+/// Appends the data of a chunked body to `out` and returns where the body ends, or `.None` while part
+/// of it is still to come.
+priv fn read_chunks(bytes: [u8], mut out: std.bytes.Bytes) -> Option<u64> fails { Fault } {
+    let at: u64 = 0
+    while true {
+        let line_end = std.bytes.find(bytes, at, bytes.len(), "\r\n")
+        if line_end == bytes.len() { return .None }
+        let size = chunk_size(bytes[at..line_end])?
+        at = line_end + 2
+        if size == 0 { break }
+        let left = bytes.len() - at
+        if left < 2 || left - 2 < size { return .None }
+        out.push_bytes(bytes[at..at + size])
+        at += size
+        if !(bytes[at] == '\r' && bytes[at + 1] == '\n') { fail Fault { why: "reply has a bad chunk" } }
+        at += 2
+    }
+    // Trailers run up to an empty line.
+    while true {
+        let line_end = std.bytes.find(bytes, at, bytes.len(), "\r\n")
+        if line_end == bytes.len() { return .None }
+        let last = line_end == at
+        at = line_end + 2
+        if last { return .Some(at) }
+    }
+    .None
+}
+
+/// The hex number a chunk starts with; an extension may follow it.
+priv fn chunk_size(line: [u8]) -> u64 fails { Fault } {
+    let size: u64 = 0
+    let digits: u64 = 0
+    for c in line {
+        let .Some(digit) = std.enc.hex_nibble(c) else { break }
+        size = size * 16 + digit.to_u64()
+        digits += 1
+        // Fifteen digits can't overflow, and no real chunk comes near them.
+        if digits > 15 { break }
+    }
+    if digits == 0 || digits > 15 { fail Fault { why: "reply has a bad chunk size" } }
+    size
+}
+
+/// The runtime API, and the connection to it once there is one.
+priv linear struct Client {
+    /// `host:port`, as `AWS_LAMBDA_RUNTIME_API` gives it.
+    host: str
+    socket: Option<std.os.Fd>
+}
+
+priv fn new_client() -> Client needs { std.sys.Env } {
+    Client { host: std.sys.Env.var("AWS_LAMBDA_RUNTIME_API") ?? "", socket: .None }
+}
+
+priv fn close_client(move c: Client) needs { std.sys.Net } {
+    let Client { socket, .. } = move c
+    if move socket is .Some(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+priv fn get_next(mut c: Client) -> Reply needs { std.sys.Dns, std.sys.Net } fails { Fault } {
+    let head = request_head(c.host, "GET", "invocation/next", [], 0)
+    c.call(head, [])?
+}
+
+priv fn post(mut c: Client, path: str, headers: [(str, str)], body: [u8]) -> Reply needs { std.sys.Dns, std.sys.Net } fails { Fault } {
+    let head = request_head(c.host, "POST", path, headers, body.len())
+    c.call(head, body)?
+}
+
+/// Sends one request and waits, without a time limit, for its reply. A kept-alive connection may have
+/// closed while it was idle, so a request it left unanswered goes out once more on a new one. That is
+/// safe here: Lambda refuses a second result for the same invocation.
+priv fn Client.call(mut c: Client, head: [u8], body: [u8]) -> Reply needs { std.sys.Dns, std.sys.Net } fails { Fault } {
+    let idle = std.mem.replace(mut c.socket, .None)
+    if move idle is .Some(fd) {
+        match try c.exchange(move fd, head, body) {
+            .Ok(reply) => return reply,
+            .Err(fault) => if !fault.unanswered { fail fault },
+        }
+    }
+    let fd = dial(c.host)?
+    c.exchange(move fd, head, body)?
+}
+
+/// One request and reply over `fd`, which is kept for the next call when the reply allows it.
+priv fn Client.exchange(mut c: Client, move fd: std.os.Fd, head: [u8], body: [u8]) -> Reply needs { std.sys.Net } fails { Fault } {
+    let reply = round_trip(fd, head, body) catch {
+        fault => {
+            std.sys.Net.close_quiet(move fd)
+            fail fault
+        }
+    }
+    let spare = if reply.reusable { std.mem.replace(mut c.socket, .Some(move fd)) } else { Option.Some(move fd) }
+    if move spare is .Some(unused) { std.sys.Net.close_quiet(move unused) }
+    reply
+}
+
+priv fn round_trip(fd: std.os.Fd, head: [u8], body: [u8]) -> Reply needs { std.sys.Net } fails { Fault } {
+    let received = std.bytes.Bytes.new()
+    try {
+        std.sys.Net.send(fd, head)?
+        std.sys.Net.send(fd, body)?
+        while true {
+            let ended = std.sys.Net.recv(fd, mut received)? == 0
+            if parse_reply(received, ended)? is .Some(reply) { return reply }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => fail Fault { why: "connection failed: $kind", unanswered: received.is_empty() }
+        Fault { why, unanswered } => fail Fault { why, unanswered }
+    }
+    fail Fault { why: "connection closed inside a reply" }
+}
+
+/// Connects to `host:port`, trying each address the name has.
+priv fn dial(host: str) -> std.os.Fd needs { std.sys.Dns, std.sys.Net } fails { Fault } {
+    let addresses = resolve(host)?
+    let why = "$host has no address"
+    for address in addresses {
+        match try std.sys.Net.connect(address, .None) {
+            .Ok(fd) => return fd,
+            .Err(e) => why = "can't connect to $host: ${e.kind}",
+        }
+    }
+    fail Fault { why }
+}
+
+priv fn resolve(host: str) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { Fault } {
+    let bytes = std.bytes.of_str(host)
+    let .Some(colon) = std.bytes.rfind_byte(bytes, ':') else {
+        fail Fault { why: "AWS_LAMBDA_RUNTIME_API is not host:port: \"$host\"" }
+    }
+    let port = std.num.parse_u64(host[colon + 1..]) ?? 0
+    if port == 0 || port > 65535 { fail Fault { why: "AWS_LAMBDA_RUNTIME_API has a bad port: \"$host\"" } }
+    let name = host[..colon].clone()
+    try {
+        std.sys.SocketAddr.from_dns(std.sys.Dns.resolve(name)?, port.to_u16())?
+    } catch {
+        std.Malformed { .. } => fail Fault { why: "can't resolve $host" }
+        _ => fail Fault { why: "can't resolve $host" }
+    }
+}

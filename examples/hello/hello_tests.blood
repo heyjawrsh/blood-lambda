@@ -1,0 +1,10 @@
+namespace hello
+
+test "greets by name" {
+    assert greet(Event { name: "Ada" })?.greeting == "Hello, Ada."
+}
+
+test "an empty name is the caller's error" {
+    let kind = try { greet(Event { name: "" })?.greeting } catch { lambda.Error { kind, .. } => kind }
+    assert kind == "NameMissing"
+}

@@ -1,0 +1,87 @@
+/// A handler that exercises the runtime from outside: each payload names an `op`, and the answer shows
+/// what the handler was given. Set `PROBE_INIT_FAIL=1` to see a startup failure.
+namespace probe
+
+/// Over the 5,000,000 a caller may ask for, and under Lambda's 6 MB limit.
+priv const MAX_BYTES: u64 = 6_000_000
+/// The longest a Lambda function may run.
+priv const MAX_SLEEP_MS: u64 = 900_000
+
+pub fn main() -> u8 {
+    provide { lambda.Host } {
+        if (std.sys.Env.var("PROBE_INIT_FAIL") ?? "") == "1" {
+            return lambda.fail_init(lambda.Error { kind: "InitFailed", message: "PROBE_INIT_FAIL is set" })
+        }
+        let function = lambda.Function.from_env()
+        let count: u64 = 0
+        lambda.run { payload, context =>
+            count += 1
+            try answer(payload, context, function, count)
+        }
+    }
+}
+
+priv fn answer(payload: [u8], context: lambda.Context, function: lambda.Function, count: u64) -> std.bytes.Bytes needs { std.sys.Clock } fails { lambda.Error } {
+    // `echo` takes any JSON, so nesting may go as deep as the payload is long.
+    let doc = std.json.Doc.parse_bytes_with(payload, std.json.ParseOptions { max_depth: payload.len() }) catch {
+        bad => fail invalid(bad.format())
+    }
+    let event = doc.root()
+    let .Some(op_node) = event.get("op") else { fail invalid("the payload is not an object with an op") }
+    let .Some(op) = op_node.as_str() else { fail invalid("op is not a string") }
+    let out = std.bytes.Bytes.new()
+    match op {
+        "echo" => {
+            let .Some(value) = event.get("value") else { fail invalid("echo needs a value") }
+            out.push_str("{\"value\":")
+            out.push_bytes(value.raw_bytes())
+            out.push_byte('}')
+        }
+        "context" => push_context(mut out, context, function),
+        "count" => out.push_str("{\"count\":$count}"),
+        "sleep" => {
+            let ms = whole(event, "ms", MAX_SLEEP_MS)?
+            std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+            out.push_str("{\"slept\":$ms}")
+        }
+        "size" => {
+            let bytes = whole(event, "bytes", MAX_BYTES)?
+            out.push_str("{\"data\":\"")
+            out.push_bytes(Vec.filled<u8>(bytes, 'a'))
+            out.push_str("\"}")
+        }
+        "fail" => fail lambda.Error { kind: text(event, "type")?, message: text(event, "message")? },
+        _ => fail lambda.Error { kind: "UnknownOp", message: "unknown op: $op" },
+    }
+    out
+}
+
+priv fn push_context(mut out: std.bytes.Bytes, context: lambda.Context, function: lambda.Function) needs { std.sys.Clock } {
+    out.push_str("{\"request_id\":")
+    std.json.push_str(mut out, context.request_id)
+    out.push_str(",\"function_arn\":")
+    std.json.push_str(mut out, context.function_arn)
+    out.push_str(",\"deadline_ms\":${context.deadline_ms},\"remaining_ms\":${context.remaining_ms()},\"trace_id\":")
+    std.json.push_str(mut out, context.trace_id)
+    out.push_str(",\"function_name\":")
+    std.json.push_str(mut out, function.name)
+    out.push_str(",\"memory_mb\":${function.memory_mb}}")
+}
+
+priv fn whole(event: std.json.DocNode, key: str, most: u64) -> u64 fails { lambda.Error } {
+    if event.get(key) is .Some(node) {
+        if node.as_u64() is .Some(n) && n <= most { return n }
+    }
+    fail invalid("$key is not a whole number up to $most")
+}
+
+priv fn text(event: std.json.DocNode, key: str) -> str fails { lambda.Error } {
+    if event.get(key) is .Some(node) {
+        if node.as_str() is .Some(s) { return s }
+    }
+    fail invalid("$key is not a string")
+}
+
+priv fn invalid(message: str) -> lambda.Error {
+    lambda.Error { kind: "InvalidEvent", message: message.clone() }
+}

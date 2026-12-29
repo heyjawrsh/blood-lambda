@@ -1,0 +1,22 @@
+/// What the runtime needs from the machine.
+namespace lambda
+
+/// Every service [[run]] uses. Provide it in `main`, beside whatever else the handler needs:
+/// `provide { lambda.Host, std.sys.SystemFs } { .. }`.
+pub bundle Host = {
+    std.sys.Clock.Live, std.sys.Dns.Live, std.sys.Net.Live, std.sys.SystemEnv, std.sys.SystemStdio, Environ
+}
+
+/// Sets this process's own environment variables, through the C library.
+pub extern service Environ {
+    priv fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv"
+}
+
+/// Exports `trace_id` where the X-Ray SDKs look for it. An invocation without one clears the last.
+/// `setenv` can only fail for lack of memory, and a missing trace id is no reason to stop.
+priv fn export_trace_id(trace_id: str) needs { Environ } {
+    provide { std.mem.Arena } {
+        let value = std.ffi.CStr.from_str(trace_id) catch { std.Malformed { .. } => c"" }
+        let _ = Environ.setenv(c"_X_AMZN_TRACE_ID", value, 1)
+    }
+}
