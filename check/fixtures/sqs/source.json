@@ -1,0 +1,12 @@
+{
+  "standard-queue.json": {
+    "url": "https://docs.aws.amazon.com/lambda/latest/dg/with-sqs.html",
+    "heading": "Example Amazon SQS message event (standard queue)",
+    "fetched": "2026-12-29"
+  },
+  "fifo-queue.json": {
+    "url": "https://docs.aws.amazon.com/lambda/latest/dg/with-sqs.html",
+    "heading": "Example Amazon SQS message event (FIFO queue)",
+    "fetched": "2026-12-29"
+  }
+}

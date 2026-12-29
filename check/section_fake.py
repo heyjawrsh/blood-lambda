@@ -621,47 +621,51 @@ def init_failure(probe):
     return Session(probe, env={"PROBE_INIT_FAIL": "1"})
 
 
+def expect_init_error(session):
+    request = session.wait_until(
+        lambda: next((r for r in session.api.requests if r.method != "GET"), None),
+        10,
+        "POST %s" % INIT_ERROR,
+    )
+    # runtimes-api.html, "Initialization error": path, header and body.
+    if (request.method, request.target) != ("POST", INIT_ERROR):
+        raise CheckFailed("expected POST %s, saw %s" % (INIT_ERROR, request))
+    seen = request.header(ERROR_TYPE_HEADER)
+    if seen != "InitFailed":
+        raise CheckFailed(
+            "init error: expected the header %s: InitFailed, saw %s"
+            % (ERROR_TYPE_HEADER, "no such header" if seen is None else seen)
+        )
+    body = parse_json(request.body, "init error body")
+    expect_error_body(body, "InitFailed", "init error")
+    if not body["errorMessage"]:
+        raise CheckFailed("init error: expected a non-empty errorMessage, saw %s" % clip(repr(body)))
+
+
+def expect_init_exit(session, cause):
+    # runtimes-custom.html, "Initialization tasks": report the error "and exit
+    # immediately". The contract adds the non-zero status.
+    session.wait_until(
+        lambda: session.process.poll() is not None,
+        10,
+        "the probe to exit after %s" % cause,
+        needs_process=False,
+    )
+    status = session.process.poll()
+    if status <= 0:
+        raise CheckFailed("expected the probe to exit with a non-zero status, it %s" % describe_exit(status))
+
+
 @check
 def init_error_request(probe):
     with init_failure(probe) as session:
-        request = session.wait_until(
-            lambda: next((r for r in session.api.requests if r.method != "GET"), None),
-            10,
-            "POST %s" % INIT_ERROR,
-        )
-        # runtimes-api.html, "Initialization error": path, header and body.
-        if (request.method, request.target) != ("POST", INIT_ERROR):
-            raise CheckFailed("expected POST %s, saw %s" % (INIT_ERROR, request))
-        seen = request.header(ERROR_TYPE_HEADER)
-        if seen != "InitFailed":
-            raise CheckFailed(
-                "init error: expected the header %s: InitFailed, saw %s"
-                % (ERROR_TYPE_HEADER, "no such header" if seen is None else seen)
-            )
-        body = parse_json(request.body, "init error body")
-        expect_error_body(body, "InitFailed", "init error")
-        if not body["errorMessage"]:
-            raise CheckFailed(
-                "init error: expected a non-empty errorMessage, saw %s" % clip(repr(body))
-            )
+        expect_init_error(session)
 
 
 @check
 def init_exit_status(probe):
-    # runtimes-custom.html, "Initialization tasks": report the error "and exit
-    # immediately". The contract adds the non-zero status.
     with init_failure(probe) as session:
-        session.wait_until(
-            lambda: session.process.poll() is not None,
-            10,
-            "the probe to exit after PROBE_INIT_FAIL=1",
-            needs_process=False,
-        )
-        status = session.process.poll()
-        if status <= 0:
-            raise CheckFailed(
-                "expected the probe to exit with a non-zero status, it %s" % describe_exit(status)
-            )
+        expect_init_exit(session, "PROBE_INIT_FAIL=1")
 
 
 @check

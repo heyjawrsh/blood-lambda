@@ -1,0 +1,12 @@
+{
+  "ec2-state-change.json": {
+    "url": "https://docs.aws.amazon.com/eventbridge/latest/ref/events-structure.html",
+    "heading": "Example: Amazon EC2 instance state-change notification",
+    "fetched": "2026-12-29"
+  },
+  "cloudformation-stack.json": {
+    "url": "https://docs.aws.amazon.com/eventbridge/latest/ref/overiew-event-structure.html",
+    "heading": "Event structure, the complete event",
+    "fetched": "2026-12-29"
+  }
+}

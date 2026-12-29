@@ -1,0 +1,7 @@
+{
+  "proxy-request.json": {
+    "url": "https://docs.aws.amazon.com/apigateway/latest/developerguide/set-up-lambda-proxy-integrations.html",
+    "heading": "Input format of a Lambda function for proxy integration, the example output",
+    "fetched": "2026-12-29"
+  }
+}

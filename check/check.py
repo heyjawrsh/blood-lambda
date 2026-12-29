@@ -6,12 +6,22 @@ import os
 import signal
 import sys
 
+import section_events
 import section_fake
 import section_rie
 from common import CannotRun
+from events_checks import KINDS
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 STANDINS = os.path.join(HERE, "standins")
+SECTIONS = ("fake", "rie", "events-fake", "events-rie")
+# The options each section needs.
+NEEDS = {
+    "fake": ("probe",),
+    "rie": ("bootstrap",),
+    "events-fake": ("events_probe", "unmodeled"),
+    "events-rie": ("events_bootstrap", "unmodeled"),
+}
 
 
 class Probe:
@@ -36,14 +46,41 @@ def executable(path, option):
     return path
 
 
-def standin_probe(name, image):
-    script = os.path.join(STANDINS, "good.py" if name == "good" else "broken.py")
+def standin_probe(name, image, events=False):
+    prefix = "events_" if events else ""
+    script = os.path.join(STANDINS, prefix + ("good.py" if name == "good" else "broken.py"))
+    modules = ["good.py"] + (["events_good.py"] if events else [])
     return Probe(
         command=[sys.executable, script],
         image=image,
-        files=[(script, "/var/task/bootstrap"), (os.path.join(STANDINS, "good.py"), "/var/task/good.py")],
+        files=[(script, "/var/task/bootstrap")]
+        + [(os.path.join(STANDINS, module), "/var/task/" + module) for module in modules],
         env={"STANDIN_BREAK": name, "PYTHONDONTWRITEBYTECODE": "1"},
     )
+
+
+def option(name):
+    return "--" + name.replace("_", "-")
+
+
+def choose_sections(options):
+    """The sections to run. With `all`, those whose artifacts were given."""
+    if options.section != "all":
+        return (options.section,)
+    if options.standin:
+        return ("fake", "rie")
+    if (options.events_probe or options.events_bootstrap) and not options.unmodeled:
+        raise CannotRun("--events-probe and --events-bootstrap need --unmodeled; see --help")
+    chosen = []
+    for section in SECTIONS:
+        missing = [option(name) for name in NEEDS[section] if not getattr(options, name)]
+        if not missing:
+            chosen.append(section)
+        elif not options.json:
+            print("skip %s: %s not given" % (section, " and ".join(missing)))
+    if not chosen:
+        raise CannotRun("no artifact was given; see --help")
+    return tuple(chosen)
 
 
 def run_sections(options):
@@ -60,12 +97,12 @@ def run_sections(options):
             print("\n".join("    " + line for line in text.splitlines()))
             print("---", flush=True)
 
-    sections = ("fake", "rie") if options.section == "all" else (options.section,)
+    sections = choose_sections(options)
     targets = {}
     # Every argument is checked before anything starts.
     if options.standin:
         for section in sections:
-            targets[section] = standin_probe(options.standin, options.standin_image)
+            targets[section] = standin_probe(options.standin, options.standin_image, section.startswith("events"))
     else:
         if "fake" in sections:
             path = executable(options.probe, "--probe")
@@ -75,10 +112,27 @@ def run_sections(options):
             targets["rie"] = Probe(
                 image=section_rie.IMAGE, files=[(path, "/var/task/bootstrap")], artifact=path
             )
+        if "events-fake" in sections:
+            path = executable(options.events_probe, "--events-probe")
+            targets["events-fake"] = Probe(command=[path], artifact=path)
+        if "events-rie" in sections:
+            path = executable(options.events_bootstrap, "--events-bootstrap")
+            targets["events-rie"] = Probe(
+                image=section_rie.IMAGE, files=[(path, "/var/task/bootstrap")], artifact=path
+            )
+    if any(section.startswith("events") for section in sections):
+        if not options.unmodeled or not os.path.isfile(options.unmodeled):
+            raise CannotRun("--unmodeled must name the unmodeled.json file; see --help")
+        kinds = options.kinds.split(",") if options.kinds else KINDS + ("startup",)
+        only = {"kinds": [kind for kind in KINDS if kind in kinds], "startup": "startup" in kinds}
     if "fake" in sections:
         section_fake.run(targets["fake"], report)
     if "rie" in sections:
         section_rie.run(targets["rie"], report, print_logs)
+    if "events-fake" in sections:
+        section_events.run_fake(targets["events-fake"], options.unmodeled, report, **only)
+    if "events-rie" in sections:
+        section_events.run_rie(targets["events-rie"], options.unmodeled, report, print_logs, **only)
     counts = {status: sum(r.status == status for r in results) for status in ("ok", "warn", "FAIL")}
     if options.json:
         print(json.dumps([[r.section, r.name, r.status, r.detail] for r in results]))
@@ -95,11 +149,18 @@ def main():
     )
     parser.add_argument("--probe", help="the macOS arm64 probe, for the fake section")
     parser.add_argument("--bootstrap", help="the Linux arm64 bootstrap, for the rie section")
-    parser.add_argument("--section", choices=("fake", "rie", "all"), default="all")
+    parser.add_argument("--events-probe", help="the macOS arm64 events probe, for the events-fake section")
+    parser.add_argument("--events-bootstrap", help="the Linux arm64 events bootstrap, for the events-rie section")
+    parser.add_argument("--unmodeled", help="the events probe's unmodeled.json, for both events sections")
+    parser.add_argument(
+        "--section", choices=SECTIONS + ("all",), default="all",
+        help="all, the default, runs every section whose artifacts are given",
+    )
     parser.add_argument("--prove", action="store_true", help="test the check itself with stand-ins")
     # Used by --prove.
     parser.add_argument("--standin", help=argparse.SUPPRESS)
     parser.add_argument("--standin-image", help=argparse.SUPPRESS)
+    parser.add_argument("--kinds", help=argparse.SUPPRESS)
     parser.add_argument("--json", action="store_true", help=argparse.SUPPRESS)
     options = parser.parse_args()
 
