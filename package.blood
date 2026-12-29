@@ -1,0 +1,12 @@
+/// An AWS Lambda custom runtime for functions written in Blood.
+///
+/// `.Net` reaches the runtime API, `.Env` finds its address and the function's settings, `.Clock`
+/// measures the time left, and `.Stdio` logs to stderr. `setenv` is the only C call: it exports the
+/// trace id, which `std` can't do.
+Package {
+    name: "lambda"
+    version: "0.1.0"
+    src: "src"
+    caps: [.Clock, .Env, .Net, .Stdio]
+    ffi: Ffi { symbols: ["setenv"] }
+}

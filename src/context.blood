@@ -1,0 +1,63 @@
+/// What a handler is told, and what it answers when it fails.
+namespace lambda
+
+/// One invocation, as the runtime API describes it.
+pub struct Context {
+    pub request_id: str = ""
+    /// The function, version or alias that was invoked.
+    pub function_arn: str = ""
+    /// When Lambda will stop this invocation, in milliseconds since 1970.
+    pub deadline_ms: u64 = 0
+    /// The X-Ray tracing header, or `""` when there is none.
+    pub trace_id: str = ""
+}
+
+/// How long the handler has left, or 0 once the deadline has passed.
+pub fn Context.remaining_ms(c: Context) -> u64 needs { std.sys.Clock } {
+    c.remaining_ms_at(std.sys.Clock.wall())
+}
+
+/// How long is left at `now`.
+pub fn Context.remaining_ms_at(c: Context, now: std.time.Timestamp) -> u64 {
+    if now.ns < 0 { return c.deadline_ms }
+    std.u64.saturating_sub(c.deadline_ms, now.ns.to_u64() / 1_000_000)
+}
+
+/// The function's own settings, the same for every invocation. Anything Lambda did not set is `""`
+/// or 0.
+pub struct Function {
+    pub name: str = ""
+    pub memory_mb: u64 = 0
+    pub version: str = ""
+    pub log_group: str = ""
+    pub log_stream: str = ""
+}
+
+pub fn Function.from_env() -> Function needs { std.sys.Env } {
+    Function {
+        name: std.sys.Env.var("AWS_LAMBDA_FUNCTION_NAME") ?? "",
+        memory_mb: std.num.parse_u64(std.sys.Env.var("AWS_LAMBDA_FUNCTION_MEMORY_SIZE") ?? "") ?? 0,
+        version: std.sys.Env.var("AWS_LAMBDA_FUNCTION_VERSION") ?? "",
+        log_group: std.sys.Env.var("AWS_LAMBDA_LOG_GROUP_NAME") ?? "",
+        log_stream: std.sys.Env.var("AWS_LAMBDA_LOG_STREAM_NAME") ?? "",
+    }
+}
+
+/// Why a handler or a startup failed, as Lambda reports it to the caller.
+pub struct Error {
+    /// Lambda's `errorType`: a short name such as `OrderNotFound`.
+    pub kind: str
+    /// Lambda's `errorMessage`.
+    pub message: str
+}
+
+/// The JSON body both error endpoints take.
+priv fn error_body(e: Error) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"errorMessage\":")
+    std.json.push_str(mut out, e.message)
+    out.push_str(",\"errorType\":")
+    std.json.push_str(mut out, e.kind)
+    out.push_str(",\"stackTrace\":[]}")
+    out
+}

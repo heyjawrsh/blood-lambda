@@ -1,0 +1,93 @@
+/// The runtime loop: fetch an invocation, call the handler, post what it answers, repeat.
+namespace lambda
+
+/// Serves invocations until the runtime API fails, then returns the exit status for `main`. `handler`
+/// gets each payload as the bytes Lambda sent, and answers with the bytes to send back.
+///
+/// An `.Err` is reported to Lambda as the invocation's error, and the loop goes on.
+pub fn run(handler: ([u8], Context) -> Result<std.bytes.Bytes, Error>) -> u8 needs { Host } {
+    let client = new_client()
+    let fault = serve(mut client, handler)
+    close_client(move client)
+    std.sys.Stdio.eprintln("lambda: ${fault.why}")
+    1
+}
+
+/// Like [[run]], with the payload decoded from JSON and the answer encoded to it. A payload that does
+/// not decode is reported as an `InvalidEvent` error, and `handler` is not called.
+pub fn run_json<In: std.Json, Out: std.Json>(handler: (In, Context) -> Result<Out, Error>) -> u8 needs { Host } {
+    run { payload, context => answer_json(payload, context, handler) }
+}
+
+priv fn answer_json<In: std.Json, Out: std.Json>(payload: [u8], context: Context, handler: (In, Context) -> Result<Out, Error>) -> Result<std.bytes.Bytes, Error> {
+    match try std.json.decode_bytes<In>(payload) {
+        .Ok(event) => handler(event, context).map { move answer => std.bytes.Bytes.from_vec(std.bytes.of_str(std.json.encode(answer))) },
+        .Err(bad) => .Err(Error { kind: "InvalidEvent", message: bad.format() }),
+    }
+}
+
+/// Reports that the function could not start, and returns the exit status for `main`. Call it instead
+/// of [[run]]: `return lambda.fail_init(error)`.
+pub fn fail_init(error: Error) -> u8 needs { Host } {
+    let client = new_client()
+    let sent = try post_error(mut client, "init/error", "", error)
+    close_client(move client)
+    if sent is .Err(fault) { std.sys.Stdio.eprintln("lambda: ${fault.why}") }
+    std.sys.Stdio.eprintln("lambda: init failed: ${error.kind}: ${error.message}")
+    1
+}
+
+/// One fetched invocation: what the handler sees, and the id Lambda wants back with the result.
+priv struct Invocation {
+    context: Context
+    invocation_id: str
+}
+
+priv fn Invocation.from_reply(next: Reply) -> Invocation fails { Fault } {
+    if next.status != 200 { fail Fault { why: "invocation/next answered ${next.status}" } }
+    let request_id = header_in(next.head, "Lambda-Runtime-Aws-Request-Id")
+    if request_id.is_empty() { fail Fault { why: "invocation/next gave no request id" } }
+    Invocation {
+        context: Context {
+            request_id,
+            function_arn: header_in(next.head, "Lambda-Runtime-Invoked-Function-Arn"),
+            deadline_ms: std.num.parse_u64(header_in(next.head, "Lambda-Runtime-Deadline-Ms")) ?? 0,
+            trace_id: header_in(next.head, "Lambda-Runtime-Trace-Id"),
+        },
+        invocation_id: header_in(next.head, "Lambda-Runtime-Invocation-Id"),
+    }
+}
+
+/// Serves until something fails that the loop can't go on after.
+priv fn serve(mut client: Client, handler: ([u8], Context) -> Result<std.bytes.Bytes, Error>) -> Fault needs { Host } {
+    while true {
+        if (try serve_one(mut client, handler)) is .Err(fault) { return fault }
+    }
+    Fault { why: "stopped" }
+}
+
+priv fn serve_one(mut client: Client, handler: ([u8], Context) -> Result<std.bytes.Bytes, Error>) needs { Host } fails { Fault } {
+    let next = get_next(mut client)?
+    let Invocation { context, invocation_id } = Invocation.from_reply(next)?
+    export_trace_id(context.trace_id)
+    let id = context.request_id.clone()
+    let reply = match handler(next.body, context) {
+        .Ok(body) => post(mut client, "invocation/$id/response", invocation_header(invocation_id), body)?,
+        .Err(error) => post_error(mut client, "invocation/$id/error", invocation_id, error)?,
+    }
+    if reply.status >= 500 { fail Fault { why: "the runtime API answered ${reply.status} for $id" } }
+    // Lambda has already settled a result it refuses, one over the size limit for example.
+    if reply.status >= 300 { std.sys.Stdio.eprintln("lambda: the result for $id was refused with ${reply.status}") }
+}
+
+priv fn post_error(mut client: Client, path: str, invocation_id: str, error: Error) -> Reply needs { std.sys.Dns, std.sys.Net } fails { Fault } {
+    let headers = invocation_header(invocation_id)
+    headers.push(("Lambda-Runtime-Function-Error-Type", error.kind.clone()))
+    post(mut client, path, headers, error_body(error))?
+}
+
+/// Hands back the invocation id, when there was one: Lambda refuses a wrong value but not a missing one.
+priv fn invocation_header(invocation_id: str) -> Vec<(str, str)> {
+    if invocation_id.is_empty() { return [] }
+    [("Lambda-Runtime-Invocation-Id", invocation_id.clone())]
+}

@@ -1,0 +1,6 @@
+Package {
+    name: "hello"
+    entry: "hello.main"
+    caps: [.Clock, .Env, .Net, .Stdio]
+    deps: [Dep { name: "lambda", caps: [.Clock, .Env, .Net, .Stdio], allow_ffi: true }]
+}

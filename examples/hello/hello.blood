@@ -1,0 +1,19 @@
+/// The smallest useful function: `{"name":"Ada"}` in, `{"greeting":"Hello, Ada."}` out.
+namespace hello
+
+@derive(std.Json)
+pub struct Event { pub name: str }
+
+@derive(std.Json)
+pub struct Answer { pub greeting: str }
+
+priv fn greet(event: Event) -> Answer fails { lambda.Error } {
+    if event.name.is_empty() { fail lambda.Error { kind: "NameMissing", message: "name is empty" } }
+    Answer { greeting: "Hello, ${event.name}." }
+}
+
+pub fn main() -> u8 {
+    provide { lambda.Host } {
+        lambda.run_json<Event, Answer> { event, _ => try greet(event) }
+    }
+}

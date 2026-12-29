@@ -1,0 +1,92 @@
+namespace lambda
+
+priv fn fault_of(bytes: str, ended: bool) -> str {
+    try {
+        let _ = parse_reply(bytes, ended)?
+        ""
+    } catch { fault => fault.why }
+}
+
+test "a GET has no body headers" {
+    let head = request_head("127.0.0.1:9001", "GET", "invocation/next", [], 0)
+    assert head.to_str()? == "GET /2018-06-01/runtime/invocation/next HTTP/1.1\r\nHost: 127.0.0.1:9001\r\n\r\n"
+}
+
+test "a POST gives its length and keeps an empty header" {
+    let head = request_head("h:1", "POST", "invocation/r-1/response", [("A", "one"), ("B", "")], 12)
+    assert head.to_str()? == "POST /2018-06-01/runtime/invocation/r-1/response HTTP/1.1\r\nHost: h:1\r\nA: one\r\nB: \r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n"
+}
+
+test "a header value can't start another header" {
+    let head = request_head("h:1", "GET", "x", [("A", "one\r\nB: é\t")], 0)
+    assert head.to_str()?.contains("\r\nA: one??B: é?\r\n\r\n")
+}
+
+test "headers match in any case and lose their padding" {
+    let head = "HTTP/1.1 200 OK\r\nX-One:  a b \r\nx-two:c:d\r\nX-One: later"
+    assert header_in(head, "x-one") == "a b"
+    assert header_in(head, "X-Two") == "c:d"
+    assert header_in(head, "X-Three") == ""
+}
+
+test "a reply is whole only when its length has arrived" {
+    let whole = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"
+    for cut in 0..whole.len() {
+        assert parse_reply(whole[..cut], false)? is .None
+    }
+    let .Some(reply) = parse_reply(whole, false)? else { fail std.Malformed { at: 0 } }
+    assert reply.status == 200
+    assert reply.body.to_str()? == "hello"
+    assert reply.reusable
+}
+
+test "a chunked reply is whole only at its last empty line" {
+    let whole = "HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n3;x=1\r\nhel\r\nA\r\nlo, chunks\r\n0\r\nX-T: 1\r\n\r\n"
+    for cut in 0..whole.len() {
+        assert parse_reply(whole[..cut], false)? is .None
+    }
+    let .Some(reply) = parse_reply(whole, false)? else { fail std.Malformed { at: 0 } }
+    assert reply.body.to_str()? == "hello, chunks"
+    assert reply.reusable
+}
+
+test "a reply without a length runs to the end of the connection" {
+    let text = "HTTP/1.1 200 OK\r\n\r\nhello"
+    assert parse_reply(text, false)? is .None
+    let .Some(reply) = parse_reply(text, true)? else { fail std.Malformed { at: 0 } }
+    assert reply.body.to_str()? == "hello"
+    assert !reply.reusable
+}
+
+test "a connection is kept only when the reply allows it" {
+    for text in [
+        "HTTP/1.1 202 Accepted\r\nConnection: Close\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.0 202 Accepted\r\nContent-Length: 0\r\n\r\n",
+        "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\nextra",
+    ] {
+        let .Some(reply) = parse_reply(text, false)? else { fail std.Malformed { at: 0 } }
+        assert reply.status == 202 && !reply.reusable
+    }
+}
+
+test "a broken reply is a fault, never a trap" {
+    assert fault_of("SSH-2.0-x\r\n\r\n", false) == "reply is not HTTP/1.1"
+    assert fault_of("HTTP/1.1 abc\r\n\r\n", false) == "reply has no status code"
+    assert fault_of("HTTP/1.1 200\r\nContent-Length: -1\r\n\r\n", false) == "reply has a bad Content-Length"
+    assert fault_of("HTTP/1.1 200\r\nContent-Length: 99999999999999999999\r\n\r\n", false) == "reply has a bad Content-Length"
+    assert fault_of("HTTP/1.1 200\r\nContent-Length: 18446744073709551615\r\n\r\nx", true) == "connection closed inside a reply"
+    assert fault_of("HTTP/1.1 200\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n", false) == "reply has a bad chunk size"
+    assert fault_of("HTTP/1.1 200\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffffff\r\n", false) == "reply has a bad chunk size"
+    assert fault_of("HTTP/1.1 200\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nabc\r\n", false) == "reply has a bad chunk"
+    assert fault_of("HTTP/1.1 200\r\nTransfer-Enc", true) == "connection closed before a reply"
+}
+
+test "the address must be host:port" {
+    provide { std.sys.Dns.Memory } {
+        for bad in ["", "localhost", "localhost:", "localhost:0", "localhost:65536", "nowhere.test:80"] {
+            assert (try resolve(bad)) is .Err(_)
+        }
+        std.sys.DnsTable.set("api.test", ["127.0.0.1"])
+        assert resolve("api.test:9001")? == [std.sys.SocketAddr.localhost(9001)]
+    }
+}

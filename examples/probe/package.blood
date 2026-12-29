@@ -1,0 +1,6 @@
+Package {
+    name: "probe"
+    entry: "probe.main"
+    caps: [.Clock, .Env, .Net, .Stdio]
+    deps: [Dep { name: "lambda", caps: [.Clock, .Env, .Net, .Stdio], allow_ffi: true }]
+}
