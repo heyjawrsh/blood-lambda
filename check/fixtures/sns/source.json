@@ -1,0 +1,7 @@
+{
+  "notification.json": {
+    "url": "https://docs.aws.amazon.com/lambda/latest/dg/with-sns.html",
+    "heading": "Example Amazon SNS message event",
+    "fetched": "2026-12-29"
+  }
+}

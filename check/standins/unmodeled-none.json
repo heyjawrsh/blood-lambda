@@ -1,0 +1,10 @@
+{
+  "sqs": [],
+  "sqs_batch": [],
+  "sns": [],
+  "s3": [],
+  "eventbridge": [],
+  "apigw_rest": [],
+  "apigw_http": [],
+  "function_url": []
+}

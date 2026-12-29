@@ -100,11 +100,11 @@ class Children:
         self.running = set()
         self.stopped = False
 
-    def run(self, name, section, image):
+    def run(self, name, section, image, more=()):
         if self.stopped:
             raise CannotRun("interrupted")
         process = subprocess.Popen(
-            children_command(name, section, image),
+            children_command(name, section, image) + list(more),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -202,8 +202,7 @@ def print_row(name, section, expected, actual, caught, right):
     sys.stdout.flush()
 
 
-def run(wanted_section):
-    sections = ("fake", "rie") if wanted_section == "all" else (wanted_section,)
+def run_first_sections(sections):
     children = Children()
     wrong = 0
     total = 0
@@ -247,5 +246,22 @@ def run(wanted_section):
         children.stop()
         if image:
             section_rie.docker("rmi", "-f", image)
+    return total, wrong
+
+
+def run(wanted_section):
+    """Proves one section, or all four."""
+    sections = ("fake", "rie", "events-fake", "events-rie") if wanted_section == "all" else (wanted_section,)
+    first = [section for section in sections if not section.startswith("events")]
+    events = [section for section in sections if section.startswith("events")]
+    total = wrong = 0
+    if first:
+        total, wrong = run_first_sections(first)
+    if events:
+        import prove_events  # it imports from this file
+
+        verdicts, problems = prove_events.run(events)
+        total += verdicts
+        wrong += problems
     print("%d verdicts, %d problems" % (total, wrong))
     return 1 if wrong else 0

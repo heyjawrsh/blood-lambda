@@ -1,0 +1,10 @@
+{
+  "sqs": ["Records[].messageAttributes.*.binaryListValues", "Records[].messageAttributes.*.stringListValues"],
+  "sqs_batch": [],
+  "sns": ["Records[].Sns.SignatureVersion"],
+  "s3": ["Records[].s3.bucket.ownerIdentity"],
+  "eventbridge": ["version"],
+  "apigw_rest": ["requestContext.identity.clientCert.validity", "multiValueHeaders.*[]"],
+  "apigw_http": ["requestContext.authentication"],
+  "function_url": ["requestContext.authorizer.iam.*"]
+}

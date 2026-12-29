@@ -1,0 +1,12 @@
+{
+  "object-created.json": {
+    "url": "https://docs.aws.amazon.com/lambda/latest/dg/with-s3.html",
+    "heading": "Example Amazon S3 notification event",
+    "fetched": "2026-12-29"
+  },
+  "object-created-versioned.json": {
+    "url": "https://docs.aws.amazon.com/AmazonS3/latest/userguide/notification-content-structure.html",
+    "heading": "Example messages, s3:ObjectCreated:Put",
+    "fetched": "2026-12-29"
+  }
+}
