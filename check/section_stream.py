@@ -17,7 +17,10 @@ from common import (
     CannotRun, CheckFailed, CheckWarned, Result, check_artifact, clip, expect_equal, expect_error_body, parse_json, run_check,
 )
 from fakeapi import INTERRUPTED
-from stream_checks import FAIL, HEAD_TYPE, alphabet, big, binary, check_head, dumps, name, same_bytes, split_head, stream, written
+from stream_checks import (
+    FAIL, HEAD_TYPE, NOT_URL_EVENTS, URL_BODIES, alphabet, big, binary, check_head, dumps, in_base64, name, same_bytes,
+    split_head, stream, url_event, written,
+)
 from streamapi import MODE_HEADER
 
 RIE = "stream-rie"
@@ -144,6 +147,18 @@ def errors(emulator):
     emulator.error({"op": "nope"}, "UnknownOp", contains="nope")
 
 
+def url_event_body(emulator):
+    for inner in URL_BODIES:
+        for event in (url_event(inner), in_base64(url_event(inner))):
+            _, body = emulator.post(event)
+            if inner.get("http"):
+                head, body = split_head(body, "URL event")
+                check_head(head, inner["http"], "URL event")
+            same_bytes(b"".join(written(inner)), body, "S1: URL event with %s: the body" % name(inner))
+    for event in NOT_URL_EVENTS:
+        emulator.error(event, "InvalidEvent")
+
+
 def sequence(emulator):
     for event in (stream("a", "b"), stream("a", fail=FAIL), stream(fail=FAIL), "not json", big(10, 3)):
         emulator.post(event)
@@ -153,6 +168,7 @@ def sequence(emulator):
 DEFAULT = [
     ("text-and-bytes", text_and_bytes), ("http-head", http_head), ("failed-stream-body", failed_stream_body),
     ("failure-before-first-byte", failure_before_first_byte), ("big", big_bodies), ("errors", errors),
+    ("url-event-body", url_event_body),
     ("sequence", sequence),
 ]
 

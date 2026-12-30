@@ -2,3 +2,5 @@
 /.cache/
 .blood/
 __pycache__/
+/aws/out/
+/compare/rust-probe/target/

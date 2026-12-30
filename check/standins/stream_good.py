@@ -154,11 +154,23 @@ class StreamProbe(Probe):
     def parse(self, body):
         try:
             event = json.loads(body.decode("utf-8"), parse_constant=reject_constant)
+            if self.from_url(event):
+                body = event["body"].encode("utf-8")
+                if event.get("isBase64Encoded"):
+                    body = base64.b64decode(body, validate=True)
+                event = json.loads(body.decode("utf-8"), parse_constant=reject_constant)
         except ValueError as error:
             raise HandlerError("InvalidEvent", "payload is not valid JSON: %s" % error)
         if not isinstance(event, dict) or not isinstance(event.get("op"), str):
             raise HandlerError("InvalidEvent", "payload is not an object with a string op")
         return event
+
+    def from_url(self, event):
+        """Contract: a function URL's event holds the input in `body`."""
+        return (
+            isinstance(event, dict) and "op" not in event and isinstance(event.get("requestContext"), dict)
+            and isinstance(event.get("body"), str)
+        )
 
     def handler(self, event, stream):
         if event["op"] == "stream":

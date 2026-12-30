@@ -100,6 +100,10 @@ ROWS = [
     ("exits-on-undefined-input", (FAIL, ["undefined-inputs"]), None),
     ("no-report-for-undefined-input", (FAIL, ["undefined-inputs"]), None),
     ("two-reports-for-undefined-input", (FAIL, ["undefined-inputs"]), None),
+    ("ignores-url-body", (FAIL, ["url-event-body"]), (FAIL, ["url-event-body"])),
+    ("url-body-never-base64", (FAIL, ["url-event-body"]), (FAIL, ["url-event-body"])),
+    ("unwraps-any-body", (FAIL, ["url-event-body"]), (FAIL, ["url-event-body"])),
+    ("url-body-comes-first", (FAIL, ["url-event-body"]), None),
     ("init-failure-ignored", (FAIL, ["init-failure"]), (FAIL, ["init-failure"])),
     ("wrong-invocation-id", (FAIL, ["invocation-id-echoed"]), (FAIL, ["managed-headers"])),
     # Allowed, but worth a warning

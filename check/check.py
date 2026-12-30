@@ -7,6 +7,7 @@ import signal
 import sys
 import traceback
 
+import section_aws
 import section_events
 import section_fake
 import section_rie
@@ -17,7 +18,7 @@ from events_checks import KINDS
 HERE = os.path.dirname(os.path.abspath(__file__))
 STANDINS = os.path.join(HERE, "standins")
 PREFIXES = {"fake": "", "rie": "", "events": "events_", "stream": "stream_"}
-SECTIONS = ("fake", "rie", "events-fake", "events-rie", "stream-fake", "stream-rie")
+SECTIONS = ("fake", "rie", "events-fake", "events-rie", "stream-fake", "stream-rie", "aws")
 # The options each section needs.
 NEEDS = {
     "fake": ("probe",),
@@ -26,6 +27,7 @@ NEEDS = {
     "events-rie": ("events_bootstrap", "unmodeled"),
     "stream-fake": ("stream_probe",),
     "stream-rie": ("stream_bootstrap",),
+    "aws": ("deployment",),
 }
 
 
@@ -103,6 +105,9 @@ def run_sections(options):
 
     sections = choose_sections(options)
     targets = {}
+    if options.standin and options.section == "aws":
+        section_aws.run_standin(options.standin, report)
+        sections = ()
     # Every argument is checked before anything starts.
     if options.standin:
         for section in sections:
@@ -127,6 +132,8 @@ def run_sections(options):
         if "stream-fake" in sections:
             path = executable(options.stream_probe, "--stream-probe")
             targets["stream-fake"] = Probe(command=[path], artifact=path)
+        if "aws" in sections and not options.deployment:
+            raise CannotRun("--deployment is needed for this section; see --help")
         if "stream-rie" in sections:
             path = executable(options.stream_bootstrap, "--stream-bootstrap")
             targets["stream-rie"] = Probe(
@@ -149,12 +156,19 @@ def run_sections(options):
         section_stream.run_fake(targets["stream-fake"], report)
     if "stream-rie" in sections:
         section_stream.run_rie(targets["stream-rie"], report, print_logs)
-    counts = {status: sum(r.status == status for r in results) for status in ("ok", "warn", "FAIL")}
+    if "aws" in sections:
+        section_aws.run(options.deployment, options.unmodeled, report)
+    counts = {status: sum(r.status == status for r in results) for status in ("ok", "warn", "FAIL", "open", "skip")}
     if options.json:
         print(json.dumps([[r.section, r.name, r.status, r.detail] for r in results]))
     else:
-        print("%(ok)d ok, %(warn)d warn, %(FAIL)d failed" % counts)
-    return 1 if counts["FAIL"] else 0
+        text = "%(ok)d ok, %(warn)d warn, %(FAIL)d failed"
+        if options.deployment or options.section == "aws":
+            text += ", %(open)d open, %(skip)d skipped"
+        print(text % counts)
+    if counts["FAIL"]:
+        return 1
+    return 2 if counts["open"] else 0  # an open question is neither a pass nor a failure
 
 
 def main():
@@ -167,9 +181,10 @@ def main():
     parser.add_argument("--bootstrap", help="the Linux arm64 bootstrap, for the rie section")
     parser.add_argument("--events-probe", help="the macOS arm64 events probe, for the events-fake section")
     parser.add_argument("--events-bootstrap", help="the Linux arm64 events bootstrap, for the events-rie section")
-    parser.add_argument("--unmodeled", help="the events probe's unmodeled.json, for both events sections")
+    parser.add_argument("--unmodeled", help="the events probe's unmodeled.json, for the events and aws sections")
     parser.add_argument("--stream-probe", help="the macOS arm64 stream probe, for the stream-fake section")
     parser.add_argument("--stream-bootstrap", help="the Linux arm64 stream bootstrap, for the stream-rie section")
+    parser.add_argument("--deployment", help="the manifest of a deployment, for the aws section")
     parser.add_argument(
         "--section", choices=SECTIONS + ("all",), default="all",
         help="all, the default, runs every section whose artifacts are given",

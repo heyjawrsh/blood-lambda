@@ -19,6 +19,7 @@ import time
 
 import section_fake
 from common import CheckFailed, CheckWarned, clip, expect_equal, expect_error_body, parse_json
+from events_checks import load_fixtures
 from fakeapi import ERROR_TYPE_HEADER, INTERRUPTED, INVOCATION_ID_HEADER
 from streamapi import CLOSE_LIMIT, ERROR_BODY, ERROR_TYPE, MODE_HEADER, StreamSession, arrival, names_in, trailer
 
@@ -745,6 +746,48 @@ def unknown_op(probe):
             if op not in body["errorMessage"]:
                 raise CheckFailed("op %r: expected errorMessage to name the op, saw %s" % (op, clip(repr(body))))
         ask(session, stream("still here"))
+
+
+def url_event(body, **changes):
+    """AWS's sample of a function URL request, with this body."""
+    event = next(iter(load_fixtures("function_url").values()))
+    text = dumps(body)
+    return dict(event, body=text, isBase64Encoded=False, **changes)
+
+
+def in_base64(event):
+    return dict(event, body=base64.b64encode(event["body"].encode("utf-8")).decode("ascii"), isBase64Encoded=True)
+
+
+# Through a function URL the input is the event's body. Anything less than an
+# object without op, with a requestContext object and a string body, is not that.
+URL_BODIES = [
+    stream("one", "caf\u00e9"), stream("a", http={"status": 201, "headers": {"x-a": "b"}, "cookies": ["a=1"]}), big(1000, 7),
+]
+NOT_URL_EVENTS = [
+    url_event("not json"), url_event({"no": "op"}), url_event(stream("a"), requestContext=None),
+    url_event(stream("a"), requestContext="text"), dict(url_event("x"), body=stream("a")),
+]
+
+
+@check
+def url_event_body(probe):
+    with StreamSession(probe) as session:
+        for inner in URL_BODIES:
+            for event in (url_event(inner), in_base64(url_event(inner))):
+                invocation, request = session.stream(dumps(event))
+                check_body(inner, request)
+                session.settle(invocation)
+        for event in NOT_URL_EVENTS:
+            invocation, request = session.invoke(dumps(event))
+            rejected(session, invocation, request, "InvalidEvent", dumps(event))
+        invocation, request = session.invoke(dumps(url_event({"op": "nope"})))
+        rejected(session, invocation, request, "UnknownOp", "op nope in a URL event")
+        # An op of its own comes first, whatever else is in the event.
+        both = url_event(stream("from the body"), **stream("from the event"))
+        invocation, request = session.stream(dumps(both))
+        check_body(stream("from the event"), request)
+        session.settle(invocation)
 
 
 def rejected(session, invocation, request, error_type, payload):

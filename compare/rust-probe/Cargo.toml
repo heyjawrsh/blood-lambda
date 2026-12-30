@@ -1,0 +1,16 @@
+[package]
+name = "rust-probe"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+http = "1"
+lambda_runtime = "1.5.1"
+lambda_runtime_api_client = "1.1.2"
+serde_json = { version = "1", features = ["raw_value"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+# Cargo's defaults, and symbols removed. Nothing else is tuned.
+[profile.release]
+strip = true

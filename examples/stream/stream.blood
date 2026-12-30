@@ -1,5 +1,6 @@
 /// A handler that exercises streamed responses from outside: each payload names an `op` and says what to
-/// write, how it is split and when to pause or fail. Set `PROBE_INIT_FAIL=1` to see a startup failure.
+/// write, how it is split and when to pause or fail. Through a function URL, send the same JSON as the
+/// request body. Set `PROBE_INIT_FAIL=1` to see a startup failure.
 namespace stream
 
 /// The largest single write `big` makes.
@@ -37,9 +38,27 @@ pub fn main() -> u8 {
         let count: u64 = 0
         lambda.run_streaming { payload, _, out =>
             count += 1
-            try answer(payload, count, mut out)
+            try answer_event(payload, count, mut out)
         }
     }
+}
+
+priv fn answer_event(payload: [u8], count: u64, mut out: lambda.Writer) needs { lambda.Host } fails { lambda.Error } {
+    if request_body(payload)? is .Some(body) { answer(body, count, mut out)? } else { answer(payload, count, mut out)? }
+}
+
+/// The body of an HTTP event, or nothing when the payload is an op itself.
+priv fn request_body(payload: [u8]) -> Option<Vec<u8>> fails { lambda.Error } {
+    let doc = std.json.Doc.parse_bytes(payload) catch { bad => fail invalid(bad.format()) }
+    let event = doc.root()
+    if event.get("op").is_some() { return .None }
+    let .Some(context) = event.get("requestContext") else { return .None }
+    let .Some(node) = event.get("body") else { return .None }
+    let .Some(body) = node.as_str_bytes() else { return .None }
+    if !context.is_object() { return .None }
+    let encoded = if event.get("isBase64Encoded") is .Some(flag) { flag.as_bool() ?? false } else { false }
+    if !encoded { return .Some(body.to_vec()) }
+    .Some(std.enc.base64_decode_vec(body, .Standard) catch { std.Malformed { .. } => fail invalid("the body is not base64") })
 }
 
 priv fn answer(payload: [u8], count: u64, mut out: lambda.Writer) needs { lambda.Host } fails { lambda.Error } {

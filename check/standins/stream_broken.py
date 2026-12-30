@@ -832,6 +832,37 @@ class DoesNothing(StreamProbe):
             time.sleep(60)
 
 
+class IgnoresUrlBody(StreamProbe):
+    name = "ignores-url-body"
+
+    def from_url(self, event):
+        return False
+
+
+class UrlBodyNeverBase64(StreamProbe):
+    name = "url-body-never-base64"
+
+    def from_url(self, event):
+        found = super().from_url(event)
+        if found:
+            event["isBase64Encoded"] = False
+        return found
+
+
+class UnwrapsAnyBody(StreamProbe):
+    name = "unwraps-any-body"
+
+    def from_url(self, event):
+        return isinstance(event, dict) and "op" not in event and isinstance(event.get("body"), str)
+
+
+class UrlBodyComesFirst(StreamProbe):
+    name = "url-body-comes-first"
+
+    def from_url(self, event):
+        return isinstance(event, dict) and isinstance(event.get("requestContext"), dict) and isinstance(event.get("body"), str)
+
+
 class ExitsAtOnce(StreamProbe):
     name = "exits-at-once"
 
