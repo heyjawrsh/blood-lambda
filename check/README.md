@@ -1,6 +1,6 @@
 # Lambda runtime check
 
-This check decides whether a probe handler speaks the AWS Lambda runtime API correctly, whether a second probe handles typed AWS events correctly, and whether a third streams its responses correctly. It treats all of them as black boxes and never looks at their source.
+This check decides whether a probe handler speaks the AWS Lambda runtime API correctly, whether a second probe handles typed AWS events correctly, and whether a third streams its responses correctly. One more section checks all three on real AWS. It treats all of them as black boxes and never looks at their source.
 
 ## Run it
 
@@ -12,6 +12,7 @@ This check decides whether a probe handler speaks the AWS Lambda runtime API cor
 ./run.sh --events-bootstrap path/to/linux/events-bootstrap --unmodeled path/to/unmodeled.json --section events-rie
 ./run.sh --stream-probe path/to/macos/stream-probe --section stream-fake
 ./run.sh --stream-bootstrap path/to/linux/stream-bootstrap --section stream-rie
+./run.sh --deployment path/to/deployment.json --unmodeled path/to/unmodeled.json --section aws
 ./run.sh --prove
 ```
 
@@ -22,8 +23,10 @@ It prints one line per check, then a summary.
 - `ok`: the check passed.
 - `FAIL`: the probe broke something its contract or AWS's documentation requires.
 - `warn`: the probe differs on something that is not required. Warnings do not change the exit status.
+- `open`, only in `aws`: no verdict. Something did not happen in time, or AWS refused a call.
+- `skip`, only in `aws`: not run, with the reason.
 
-The exit status is 0 if every check passes, 1 if any check fails, and 2 if the check could not run.
+The exit status is 0 if every check passes, 1 if any check fails, and 2 if the check could not run or something stayed open.
 
 ## What it needs
 
@@ -34,7 +37,8 @@ The exit status is 0 if every check passes, 1 if any check fails, and 2 if the c
 - `events-rie`: the same Docker setup, with one container per event kind. Takes under a minute.
 - `stream-fake`: the same Mac. Takes about 15 seconds.
 - `stream-rie`: the same Docker setup, with three containers. Takes a few seconds.
-- `--prove`: all of the above, and network access to install Python in a temporary image. Takes about 15 minutes. Add `--section NAME` to prove one section.
+- `aws`: a deployment, the AWS CLI logged in to its account, and network access. See "On real AWS".
+- `--prove`: everything above except AWS, and network access to install Python in a temporary image. Takes about 15 minutes. Add `--section NAME` to prove one section.
 
 Ports are picked at run time. Containers are named `blood-lambda-check-...` and are removed at the end, also after Ctrl-C. The base image and Docker's build cache stay.
 
@@ -134,6 +138,8 @@ The operations:
 - **S5.** The process serves the next event after all of these.
 - **S6.** The parts arrive with the pauses between them.
 
+Through a function URL the input is in the event's `body`. An event without `op`, with an object `requestContext` and a string `body`, is read from there, after decoding base64 if the event says so.
+
 Inputs that these rules do not define may give any answer. There must be exactly one report, the framing must hold, and the process must keep serving.
 
 ### Timing
@@ -216,6 +222,76 @@ The emulator hides these:
 - the type trailer when it is empty or cannot be a header value
 - responses of more than 6,291,556 bytes
 
+## On real AWS
+
+`aws` checks a deployment. It reads one file, the manifest that the deploy script writes, and creates no resources.
+
+```
+./run.sh --deployment path/to/deployment.json --unmodeled path/to/unmodeled.json --section aws
+```
+
+It takes about 10 to 20 minutes. Most of that is waiting for AWS. Lines that start with `...` say what it waits for.
+
+### What it does to the account
+
+- It uses the AWS CLI with the login that is already there. It never reads or prints credentials. Account ids, ARNs, URLs and names are replaced before a line is printed.
+- It sends test traffic to the deployed functions, queues, topic, bucket, event bus and URLs. That includes one small object in the bucket.
+- It sets one variable, `BLP_COLD_START`, on the functions `probe` and `rust-probe`, because a changed configuration makes Lambda start new environments. It removes the variable at the end, also after Ctrl-C.
+- It deletes nothing. The object and the failed messages stay until the teardown script runs.
+- It stops before any traffic if the manifest is incomplete, if a function in it does not exist, or if the manifest is for real AWS and `AWS_ENDPOINT_URL` is set.
+
+`aws_cli.py` holds every AWS call the check can make.
+
+### What it checks
+
+| Checks | What |
+| --- | --- |
+| `l6-...` | 10 cold starts and 30 warm calls of each probe, one probe after the other. They run first. |
+| `l1-...` | the first probe's contract through `Invoke`, for the Blood and the Rust probe |
+| `l2-...` | a real event from each source arrives. A small function logs it, and the check saves it in `captures/`. |
+| `l3-...` | each real event goes to the typed probe, unchanged, and must come back complete (rules B and E) |
+| `l4-...` | the HTTP client sees the status, headers, cookies and body of the typed responses. Of seven messages, only the three with the body `fail` reach the dead-letter queue. |
+| `l5-...` | streaming through the function URL: pauses, HTTP head, 20 MB, failures |
+
+- A target that is not in the manifest is skipped, not failed.
+- A field in a real event that the type drops is a failure if AWS's sample shows it, and a warning otherwise.
+- A cold sample counts only if Lambda's report line has an init duration. A warm one counts only if it has none. Others are dropped and tried again, up to 20 tries for the 10 cold ones and 60 for the 30 warm ones.
+- What a client sees of a failure in the middle of a stream is written down and not judged. AWS does not document it.
+- `InvokeWithResponseStream` is not run. AWS CLI v2 leaves that command out, and the check does not sign requests itself. So it stays unproven on AWS that a late failure is reported with its type and message.
+
+### Waiting
+
+| For | At most |
+| --- | --- |
+| one CLI call | 120 seconds |
+| a changed function to be ready | 180 seconds |
+| a new URL to answer, before it is judged | 60 seconds |
+| all real events together, sent again every 60 seconds | 300 seconds |
+| the failed messages and the empty queue | visibility timeout x receive count + 250 seconds, so 340 seconds with 30 and 3 |
+| the next byte of an HTTP response | 60 seconds |
+
+If a limit passes, the check says `open`, not `FAIL`. The HTTP checks are the exception: after the 60 seconds a URL is judged by what it answers.
+
+### The results
+
+Both files are written next to the manifest, also if the run stops early.
+
+- `results.json` holds everything. It is private.
+- `results.md` can be published. It is built from the check's own words, field names and numbers. Everything that looks like an account id, ARN, URL, name, request id or IP address is removed after that, and the file is not written if any is left.
+
+### On an emulator
+
+If the manifest has an `endpoint_url`, every CLI call gets it as `--endpoint-url`. The run then shows that the check works, and it reports no measurements. Seen with LocalStack 4.7.0, community edition:
+
+- The report line never has an init duration.
+- There are no HTTP APIs.
+- A function URL drops the cookies of a response.
+- `RESPONSE_STREAM` is accepted, but the whole answer is read as one JSON response.
+- The filter pattern for logs is ignored.
+- AWS CLI v1, which is in its image, ignores `AWS_ENDPOINT_URL` for SQS and calls real AWS. The option `--endpoint-url` works.
+
+If `aws` runs in a container, it must see the check's temporary files. Point `TMPDIR` at a folder that is mounted there under the same path.
+
 ## How the check is tested
 
 `./run.sh --prove` runs the check against stand-ins written in Python. `standins/good.py` follows the whole contract and must pass everything without a warning. Each class in `standins/broken.py` plants one bug, and the checks named for it in `prove.py` must catch it. The run also fails if a check has no bug aimed at it.
@@ -223,6 +299,8 @@ The emulator hides these:
 The events sections work the same way, with `standins/events_good.py`, `standins/events_broken.py` and `prove_events.py`. `events-fake` proves every check for every kind. `events-rie` runs each bug for one kind, because containers are slow. The two `standins/unmodeled-*.json` files prove that the unmodeled list exempts what it names and nothing else. `test_events.py` tests the path syntax and the comparison on their own.
 
 For streaming, `standins/stream_good.py` is the correct one, `standins/stream_broken.py` holds the broken ones, and `prove_stream.py` names the checks that must catch them. Two more stand-ins do nothing at all, and every check must fail for them.
+
+For `aws`, `standins/aws_good.py` plays AWS with a correct deployment. It answers the CLI commands, serves the URLs on a local port, and keeps its own clock, so that waiting takes no time. `standins/aws_broken.py` plants one fault at a time, in a probe, in the deployment or in AWS, and `prove_aws.py` says what each must lead to. A fault of AWS alone must never be called a failure of the probe. `test_aws.py` tests the parts: the report line, what may be published, that the variable is put back, and what stops the run. None of this needs an AWS account or an emulator, and none of it has seen real AWS.
 
 ## About the emulator
 
@@ -238,15 +316,14 @@ Seen with the emulator in the `provided:al2023` image:
 
 ## What it does not cover
 
-- The real Lambda service, its freezing and thawing, and its limits.
+- The real Lambda service, except in `aws`. Its freezing and thawing, and its limits, are not tested there either.
 - Extensions, SnapStart, and Managed Instances beyond the emulator's mode for them.
-- What a client of the real Lambda service sees of a streamed response.
 - Whether the pauses come from the package under test or from code in the probe.
 - Peak memory. `big-memory` only warns if a 20 MB response makes the probe grow by more than 10 MiB.
 - Event sources that are not in the table above.
 - What the probe does when the handler crashes.
 - The `_X_AMZN_TRACE_ID` variable, which is not visible from outside the probe.
-- Speed, memory use and leaks over many invocations.
+- Speed, memory use and leaks over many invocations. `aws` measures single calls.
 
 ## References
 
@@ -257,5 +334,8 @@ Seen with the emulator in the `provided:al2023` image:
 - [API Gateway format for response streaming](https://docs.aws.amazon.com/apigateway/latest/developerguide/response-transfer-mode-lambda.html)
 - [AWS's Node.js runtime interface client](https://github.com/aws/aws-lambda-nodejs-runtime-interface-client), for the content type of an HTTP head
 - [Lambda quotas](https://docs.aws.amazon.com/lambda/latest/dg/gettingstarted-limits.html)
+- [Lambda function URLs](https://docs.aws.amazon.com/lambda/latest/dg/urls-invocation.html)
+- [Invoke](https://docs.aws.amazon.com/lambda/latest/api/API_Invoke.html), for the function error and the log tail
+- [Handling errors for an SQS event source](https://docs.aws.amazon.com/lambda/latest/dg/services-sqs-errorhandling.html)
 - The pages behind the event samples are in `fixtures/*/source.json`
 - [Runtime Interface Emulator](https://github.com/aws/aws-lambda-runtime-interface-emulator)

@@ -21,7 +21,7 @@ class Result:
     def __init__(self, section, name, status, detail=""):
         self.section = section
         self.name = name
-        self.status = status  # "ok", "warn" or "FAIL"
+        self.status = status  # "ok", "warn", "FAIL"; in `aws` also "open" and "skip"
         self.detail = detail
 
     def line(self):

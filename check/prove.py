@@ -113,7 +113,8 @@ class Children:
         self.running.add(process)
         output, errors = process.communicate()
         self.running.discard(process)
-        if process.returncode not in (0, 1):
+        # The aws section gives 2 with results, when something stayed open.
+        if process.returncode not in (0, 1) and not output.strip():
             raise CannotRun("%s in %s: %s" % (name, section, errors.decode("utf-8", "replace").strip()))
         return process.returncode, json.loads(output)
 
@@ -251,6 +252,7 @@ def run_first_sections(sections):
 
 def run(wanted_section):
     """Proves one section, or all of them."""
+    import prove_aws
     import prove_events  # these import from this file
     import prove_stream
 
@@ -259,6 +261,7 @@ def run(wanted_section):
         (("fake", "rie"), run_first_sections),
         (("events-fake", "events-rie"), prove_events.run),
         (("stream-fake", "stream-rie"), prove_stream.run),
+        (("aws",), prove_aws.run),
     ):
         chosen = [section for section in sections if wanted_section in (section, "all")]
         if chosen:
