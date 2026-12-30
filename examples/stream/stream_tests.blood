@@ -7,3 +7,25 @@ test "a payload says how to write" {
     assert event.failure is .Some(failure) && failure.kind == "T"
     assert (try lambda.decode<Parts>(r#"{"op":"stream","parts":["a"],"gap_ms":-1}"#)) is .Err(_)
 }
+
+test "a request to a function URL carries the op in its body" {
+    let op = r#"{"op":"count"}"#
+    assert request_body(request(r#""{\"op\":\"count\"}""#))? is .Some(body) && body == std.bytes.of_str(op)
+    assert request_body(request(r#""{\"op\":\"count\"}","isBase64Encoded":false"#))? is .Some(body) && body == std.bytes.of_str(op)
+    assert request_body(request(r#""eyJvcCI6ImNvdW50In0=","isBase64Encoded":true"#))? is .Some(body) && body == std.bytes.of_str(op)
+    assert (try request_body(request(r#""!","isBase64Encoded":true"#))) is .Err(e) && e.kind == "InvalidEvent"
+}
+
+test "any other payload is the op itself" {
+    for payload in [
+        r#"{"op":"count"}"#,
+        r#"{"op":"count","requestContext":{},"body":"{}"}"#,
+        r#"{"requestContext":{}}"#,
+        r#"{"requestContext":{},"body":null}"#,
+        r#"{"requestContext":1,"body":"{}"}"#,
+        r#"{"body":"{}"}"#,
+        "[]",
+    ] { assert request_body(payload)? is .None }
+}
+
+priv fn request(rest: str) -> str { "{\"requestContext\":{},\"body\":$rest}" }
