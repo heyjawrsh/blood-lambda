@@ -258,6 +258,39 @@ curl -XPOST http://localhost:9000/2015-03-31/functions/function/invocations -d '
 
 To deploy, zip `bootstrap` at the root of the archive and create an arm64 function on the `provided.al2023` runtime. That step is untested.
 
+## Run the probes on AWS
+
+`aws/deploy.sh` puts the probes in an AWS account, each with its triggers, so the package can be checked against the real thing. No result is recorded here yet.
+
+```sh
+scripts/build-probe.sh && scripts/build-rust-probe.sh
+export AWS_REGION=us-east-1
+aws sts get-caller-identity
+aws/deploy.sh --plan
+aws/deploy.sh
+check/run.sh --deployment aws/out/deployment.json --unmodeled examples/events/unmodeled.json --section aws
+aws/teardown.sh
+```
+
+It needs the current AWS CLI v2, signed in with rights to create roles and functions, plus `zip` and `python3`. Run `aws sts get-caller-identity` first: the scripts give the CLI no terminal, so a login that asks for something, such as an MFA code, must already be cached. `--plan` lists everything and changes nothing. Without it, the script shows the same list, the account and the region, and waits for you to type `yes`.
+
+The check takes 10 to 20 minutes. It sends test traffic and changes one thing, the variable `BLP_COLD_START` on the two timing probes. It writes `aws/out/results.json`, which is private, and `aws/out/results.md`, which is safe to publish.
+
+- **What it makes:** twelve functions and their log groups, one role, three SQS queues, an SNS topic, an S3 bucket, an EventBridge rule, three function URLs, an HTTP API and a REST API. Each name starts with `blp-` and a random run id.
+- **The URLs are public.** Anyone who has the address of a function URL or an API can call it until you tear it down, and you pay for the calls. They could ask for large streamed answers or send large bodies that end up in the log.
+- **The limit on that:** each of the five functions with a public address can run at most 5 copies at once. Holding that limit reserves 25 of the account's concurrent executions until teardown. An account with a low limit can't reserve any, and the deploy then prints a warning for each function and carries on.
+- **Cost:** everything here is billed by use, not by the hour. A check and a teardown on the same day should cost cents at most. The two queue triggers keep polling, which costs a little until teardown.
+- **Tear down:** `aws/teardown.sh` deletes what the deploy wrote down in `aws/out/deployment.json`, by exact name, and asks AWS for each one until it is gone. It works after a failed deploy and is safe to repeat. Keep that file until it says `All gone.` If the deploy stopped before AWS gave an API or a queue trigger its id, teardown says so instead and asks you to run it once more.
+- **What may stay:** AWS adds two shared items to an account that lacks them, the free KMS key `aws/lambda` and the role `AWSServiceRoleForAPIGateway`. Teardown leaves them alone.
+
+`--only` and `--skip` take target names, separated by commas, and `--skip` also takes triggers: `sqs`, `sns`, `s3`, `eventbridge`, `function-url`, `http-api`, `rest-api`. To rehearse against an emulator, use `aws/deploy.sh --endpoint-url URL`, where `--yes` skips the question. It then uses dummy keys, never your login, and teardown finds the address in the manifest. Without that flag, both scripts refuse to run while `AWS_ENDPOINT_URL` is set.
+
+### The Rust probe
+
+`compare/rust-probe` is the same probe on the [`lambda_runtime`](https://crates.io/crates/lambda_runtime) crate, for comparison. It is built with Cargo's default release profile plus `strip = true`, and nothing else is tuned. The crate reports every error to Lambda as `unhandled`, so the probe sends its own errors to put the real type there. Successful answers go through the crate's own code.
+
+With `PROBE_RAW=1` it logs each event as it arrived, which is how real events are captured.
+
 ## Work on it
 
 ```sh
@@ -266,6 +299,8 @@ scripts/build-probe.sh
 ```
 
 `build-probe.sh` needs macOS on arm64, Blood 0.0.26 and Docker. It writes `probe`, `events-probe` and `stream-probe` to `dist/macos-arm64`, and `bootstrap`, `events-bootstrap` and `stream-bootstrap` to `dist/linux-arm64`.
+
+`build-rust-probe.sh` needs Rust and Docker. It writes `rust-probe` and `rust-bootstrap` to the same two folders.
 
 `check/` holds the acceptance check for all of those binaries. It drives the macOS ones through a stand-in runtime API and the Linux ones through the emulator. See [check/README.md](check/README.md).
 
